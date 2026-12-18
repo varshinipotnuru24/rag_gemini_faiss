@@ -17,12 +17,15 @@ from typing import Optional
 
 import faiss
 import numpy as np
-REBUILD_BATCH_SIZE = 5000
+
 from .storage_security import (
     apply_private_permissions,
     prepare_private_directory,
     secure_storage_files,
 )
+
+
+REBUILD_BATCH_SIZE = 5000
 
 
 @dataclass
@@ -349,7 +352,6 @@ class VectorStore:
         try:
             os.replace(temp, self.index_path)
             apply_private_permissions(self.index_path)
-            apply_private_permissions(self.index_path)
             try:
                 directory_fd = os.open(str(self.dir), os.O_RDONLY)
                 try:
@@ -637,7 +639,10 @@ class VectorStore:
         return fingerprint
 
     def _commit_mutation(
-        self, cur: sqlite3.Cursor, candidate: faiss.Index
+        self,
+        cur: sqlite3.Cursor,
+        candidate: faiss.Index,
+        corpus_fingerprint: str,
     ) -> None:
         temp: Optional[Path] = None
         try:
@@ -671,18 +676,11 @@ class VectorStore:
                 pass
 
             try:
-                corpus_fingerprint = self._corpus_fingerprint_cursor(cur)
+                # _advance_generation() already stored this fingerprint
+                # in the same SQLite transaction. Reuse it instead of
+                # scanning every chunk and embedding again.
                 index_generation = self._meta_int_cursor(
                     cur, "index_generation"
-                )
-                cur.executemany(
-                    """
-                    INSERT INTO meta(key, value) VALUES (?, ?)
-                    ON CONFLICT(key) DO UPDATE SET value=excluded.value
-                    """,
-                    (
-                        ("corpus_fingerprint", corpus_fingerprint),
-                    ),
                 )
                 self.conn.commit()
             except Exception:
@@ -699,7 +697,8 @@ class VectorStore:
             ) from exc
 
         try:
-            corpus_fingerprint = self._corpus_fingerprint_cursor(cur)
+            # The corpus has not changed since _advance_generation().
+            # Reuse its fingerprint instead of hashing the full corpus again.
             index_generation = self._meta_int_cursor(
                 cur, "index_generation"
             )
@@ -992,7 +991,7 @@ class VectorStore:
                     )
                     new_ids.append(int(cur.lastrowid))
 
-                self._advance_generation(cur)
+                corpus_fingerprint = self._advance_generation(cur)
                 candidate = self._clone_candidate()
                 if old_ids:
                     candidate.remove_ids(
@@ -1002,7 +1001,7 @@ class VectorStore:
                     vectors,
                     np.asarray(new_ids, dtype=np.int64),
                 )
-                self._commit_mutation(cur, candidate)
+                self._commit_mutation(cur, candidate, corpus_fingerprint)
                 return doc_id
             except Exception:
                 if self.conn.in_transaction:
@@ -1033,11 +1032,11 @@ class VectorStore:
                     "DELETE FROM documents WHERE doc_id=?",
                     (row["doc_id"],),
                 )
-                self._advance_generation(cur)
+                corpus_fingerprint = self._advance_generation(cur)
                 candidate = self._clone_candidate()
                 if ids:
                     candidate.remove_ids(np.asarray(ids, dtype=np.int64))
-                self._commit_mutation(cur, candidate)
+                self._commit_mutation(cur, candidate, corpus_fingerprint)
                 return True
             except Exception:
                 if self.conn.in_transaction:

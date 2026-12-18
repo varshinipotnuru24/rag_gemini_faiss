@@ -76,7 +76,12 @@ def test_all_chunking_strategies():
     assert semantic
     for strategy in ("fixed", "sentence", "recursive", "semantic"):
         kwargs = {"embed_fn": FakeClient().embed} if strategy == "semantic" else {}
-        assert create_chunker(strategy, max_chunk_chars=200, **kwargs).split(text)
+        assert create_chunker(
+            strategy,
+            min_chunk_chars=50,
+            max_chunk_chars=200,
+            **kwargs,
+        ).split(text)
 
 
 def test_end_to_end_persistence_and_hybrid():
