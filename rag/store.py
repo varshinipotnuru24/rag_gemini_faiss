@@ -154,6 +154,8 @@ class VectorStore:
                         for key, value in defaults.items()
                         if key not in existing
                     })
+
+                self._migrate_document_fingerprints()
             except Exception:
                 self.conn.rollback()
                 raise
@@ -210,26 +212,31 @@ class VectorStore:
     def _corpus_fingerprint(self) -> str:
         return self._corpus_fingerprint_cursor(self.conn)
 
-    def _corpus_fingerprint_cursor(self, source) -> str:
+    def _document_fingerprint_cursor(
+        self, source, doc_id: int
+    ) -> str:
         digest = hashlib.sha256()
+        document = source.execute(
+            "SELECT name, sha256 FROM documents WHERE doc_id=?",
+            (doc_id,),
+        ).fetchone()
+        if document is None:
+            raise RuntimeError(f"Document {doc_id} does not exist")
+
+        for value in (document["name"], document["sha256"]):
+            encoded = str(value).encode("utf-8")
+            digest.update(len(encoded).to_bytes(8, "big"))
+            digest.update(encoded)
+
         rows = source.execute(
             """
-            SELECT d.name, d.sha256, c.id, c.chunk_idx, c.page, c.text, c.embedding
-            FROM chunks c
-            JOIN documents d ON d.doc_id=c.doc_id
-            ORDER BY c.id
-            """
+            SELECT id, chunk_idx, page, text, embedding
+            FROM chunks WHERE doc_id=? ORDER BY id
+            """,
+            (doc_id,),
         )
         for row in rows:
-            fields = (
-                row["name"],
-                row["sha256"],
-                row["id"],
-                row["chunk_idx"],
-                row["page"],
-                row["text"],
-            )
-            for value in fields:
+            for value in (row["id"], row["chunk_idx"], row["page"], row["text"]):
                 encoded = b"N" if value is None else str(value).encode("utf-8")
                 digest.update(len(encoded).to_bytes(8, "big"))
                 digest.update(encoded)
@@ -237,6 +244,67 @@ class VectorStore:
             digest.update(len(embedding).to_bytes(8, "big"))
             digest.update(embedding)
         return digest.hexdigest()
+
+    def _corpus_fingerprint_cursor(self, source) -> str:
+        """Recompute a full fingerprint from authoritative SQLite content."""
+        digest = hashlib.sha256()
+        rows = source.execute("SELECT doc_id FROM documents ORDER BY doc_id")
+        for row in rows:
+            doc_id = int(row["doc_id"])
+            fingerprint = self._document_fingerprint_cursor(source, doc_id)
+            digest.update(str(doc_id).encode("utf-8"))
+            digest.update(fingerprint.encode("ascii"))
+        return digest.hexdigest()
+
+    def _stored_corpus_fingerprint_cursor(self, cur) -> str:
+        """Combine stored per-document hashes without reading chunk contents."""
+        digest = hashlib.sha256()
+        rows = cur.execute(
+            "SELECT doc_id, fingerprint FROM document_fingerprints ORDER BY doc_id"
+        )
+        for row in rows:
+            digest.update(str(row["doc_id"]).encode("utf-8"))
+            digest.update(row["fingerprint"].encode("ascii"))
+        return digest.hexdigest()
+
+    def _migrate_document_fingerprints(self) -> None:
+        """Backfill per-document hashes once and invalidate the old FAISS stamp."""
+        version = self._meta_text("document_fingerprint_version")
+        if version == "1":
+            return
+
+        cur = self._begin_immediate()
+        try:
+            cur.execute("DELETE FROM document_fingerprints")
+            documents = cur.execute(
+                "SELECT doc_id FROM documents ORDER BY doc_id"
+            ).fetchall()
+            for row in documents:
+                doc_id = int(row["doc_id"])
+                fingerprint = self._document_fingerprint_cursor(cur, doc_id)
+                cur.execute(
+                    "INSERT INTO document_fingerprints(doc_id, fingerprint) VALUES (?, ?)",
+                    (doc_id, fingerprint),
+                )
+            corpus_fingerprint = self._stored_corpus_fingerprint_cursor(cur)
+            cur.executemany(
+                """
+                INSERT INTO meta(key, value) VALUES (?, ?)
+                ON CONFLICT(key) DO UPDATE SET value=excluded.value
+                """,
+                (
+                    ("document_fingerprint_version", "1"),
+                    ("corpus_fingerprint", corpus_fingerprint),
+                    ("saved_index_generation", ""),
+                    ("saved_corpus_fingerprint", ""),
+                    ("faiss_file_sha256", ""),
+                ),
+            )
+            self.conn.commit()
+        except Exception:
+            if self.conn.in_transaction:
+                self.conn.rollback()
+            raise
 
     def _file_sha256(self) -> str:
         digest = hashlib.sha256()
@@ -628,8 +696,25 @@ class VectorStore:
                 raise ValueError("page must be null or an integer")
         return vectors
 
-    def _advance_generation(self, cur: sqlite3.Cursor) -> str:
-        fingerprint = self._corpus_fingerprint_cursor(cur)
+    def _advance_generation(
+        self, cur: sqlite3.Cursor, changed_doc_id: Optional[int] = None
+    ) -> str:
+        # Add/replace hashes only the changed document. Deletes are handled by
+        # the document_fingerprints foreign-key cascade.
+        if changed_doc_id is not None:
+            document_fingerprint = self._document_fingerprint_cursor(
+                cur, changed_doc_id
+            )
+            cur.execute(
+                """
+                INSERT INTO document_fingerprints(doc_id, fingerprint)
+                VALUES (?, ?)
+                ON CONFLICT(doc_id) DO UPDATE SET
+                    fingerprint=excluded.fingerprint
+                """,
+                (changed_doc_id, document_fingerprint),
+            )
+        fingerprint = self._stored_corpus_fingerprint_cursor(cur)
         generation = self._meta_int_cursor(cur, "index_generation") + 1
         cur.executemany(
             """
@@ -1029,7 +1114,7 @@ class VectorStore:
                     )
                     new_ids.append(int(cur.lastrowid))
 
-                corpus_fingerprint = self._advance_generation(cur)
+                corpus_fingerprint = self._advance_generation(cur, doc_id)
                 candidate = self._clone_candidate()
                 if old_ids:
                     candidate.remove_ids(
