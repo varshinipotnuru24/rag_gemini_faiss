@@ -164,6 +164,83 @@ class VectorStoreReliabilityTests(unittest.TestCase):
 
         self.assertEqual(self.store.stats()["vectors"], 1)
 
+    def test_repeated_search_skips_fingerprint_and_file_hash(self):
+        self.store.add_document(
+            "unchanged.txt", "unchanged", pieces("unchanged"),
+            embeddings(1),
+        )
+
+        with patch.object(
+            self.store,
+            "_corpus_fingerprint",
+            wraps=self.store._corpus_fingerprint,
+        ) as fingerprint, patch.object(
+            self.store,
+            "_corpus_fingerprint_cursor",
+            wraps=self.store._corpus_fingerprint_cursor,
+        ) as cursor_fingerprint, patch.object(
+            self.store,
+            "_file_sha256",
+            wraps=self.store._file_sha256,
+        ) as file_hash:
+            query = np.ascontiguousarray(
+                np.eye(DIM, dtype=np.float32)[0].reshape(1, -1)
+            )
+            for _ in range(5):
+                self.store.search(query, 1)
+
+        fingerprint.assert_not_called()
+        cursor_fingerprint.assert_not_called()
+        file_hash.assert_not_called()
+
+    def test_missing_generation_metadata_triggers_full_validation(self):
+        self.store.add_document(
+            "metadata.txt", "metadata", pieces("metadata"),
+            embeddings(1),
+        )
+        self.store.conn.execute(
+            "DELETE FROM meta WHERE key='index_generation'"
+        )
+        self.store.conn.commit()
+
+        with patch.object(
+            self.store,
+            "_corpus_fingerprint_cursor",
+            wraps=self.store._corpus_fingerprint_cursor,
+        ) as cursor_fingerprint:
+            self.store.search(
+                np.ascontiguousarray(
+                    np.eye(DIM, dtype=np.float32)[0].reshape(1, -1)
+                ),
+                1,
+            )
+
+        cursor_fingerprint.assert_called()
+
+    def test_invalid_generation_metadata_triggers_full_validation(self):
+        self.store.add_document(
+            "metadata.txt", "metadata", pieces("metadata"),
+            embeddings(1),
+        )
+        self.store.conn.execute(
+            "UPDATE meta SET value='invalid' WHERE key='index_generation'"
+        )
+        self.store.conn.commit()
+
+        with patch.object(
+            self.store,
+            "_corpus_fingerprint_cursor",
+            wraps=self.store._corpus_fingerprint_cursor,
+        ) as cursor_fingerprint:
+            self.store.search(
+                np.ascontiguousarray(
+                    np.eye(DIM, dtype=np.float32)[0].reshape(1, -1)
+                ),
+                1,
+            )
+
+        cursor_fingerprint.assert_called()
+
     def test_stale_faiss_index_with_matching_count_and_dim_is_rebuilt(self):
         self.store.add_document(
             "one.txt", "one", pieces("one"),

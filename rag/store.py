@@ -9,6 +9,7 @@ import os
 import sqlite3
 import tempfile
 import threading
+
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -16,7 +17,7 @@ from typing import Optional
 
 import faiss
 import numpy as np
-
+REBUILD_BATCH_SIZE = 5000
 from .storage_security import (
     apply_private_permissions,
     prepare_private_directory,
@@ -263,31 +264,60 @@ class VectorStore:
             return False
 
     def _build_index_from_sqlite(self, source=None) -> faiss.Index:
+        
+        """Build a FAISS index using bounded batches from SQLite."""
         idx = self._new_index()
         source = source if source is not None else self.conn
-        rows = source.execute(
+
+        cursor = source.execute(
             "SELECT id, embedding FROM chunks ORDER BY id"
-        ).fetchall()
-        if not rows:
-            return idx
-
-        ids: list[int] = []
-        vectors: list[np.ndarray] = []
-        for row in rows:
-            vector = np.frombuffer(row["embedding"], dtype=np.float32)
-            if vector.size != self.dim or not np.isfinite(vector).all():
-                raise RuntimeError(
-                    f"Invalid embedding in SQLite chunk {row['id']}: "
-                    f"expected {self.dim} finite float32 values"
-                )
-            ids.append(int(row["id"]))
-            vectors.append(vector)
-
-        matrix = np.vstack(vectors)
-        idx.add_with_ids(
-            np.ascontiguousarray(matrix, dtype=np.float32),
-            np.asarray(ids, dtype=np.int64),
         )
+
+        while True:
+            rows = cursor.fetchmany(REBUILD_BATCH_SIZE)
+
+            if not rows:
+                break
+
+            batch_size = len(rows)
+
+            # Allocate memory only for the current batch.
+            batch_matrix = np.empty(
+                (batch_size, self.dim),
+                dtype=np.float32,
+            )
+            batch_ids = np.empty(batch_size, dtype=np.int64)
+
+            for position, row in enumerate(rows):
+                try:
+                    vector = np.frombuffer(
+                        row["embedding"],
+                        dtype=np.float32,
+                    )
+                except (TypeError, ValueError) as exc:
+                    raise RuntimeError(
+                        f"Invalid embedding in SQLite chunk {row['id']}"
+                    ) from exc
+
+                if vector.size != self.dim or not np.isfinite(vector).all():
+                    raise RuntimeError(
+                        f"Invalid embedding in SQLite chunk {row['id']}: "
+                        f"expected {self.dim} finite float32 values"
+                    )
+
+                # Copy directly into the batch matrix.
+                np.copyto(batch_matrix[position], vector)
+
+                batch_ids[position] = int(row["id"])
+
+            # Add this batch to the candidate index.
+            idx.add_with_ids(batch_matrix, batch_ids)
+
+            # Release references before fetching the next batch.
+            del rows
+            del batch_matrix
+            del batch_ids
+
         return idx
 
     def _write_candidate_temp(self, candidate: faiss.Index) -> Path:
@@ -775,6 +805,27 @@ class VectorStore:
         self._ensure_open()
         if self.conn.in_transaction:
             raise RuntimeError("Store has an active transaction")
+
+        if not self._needs_recovery:
+            try:
+                generation_row = self.conn.execute(
+                    "SELECT value FROM meta WHERE key='index_generation'"
+                ).fetchone()
+                if generation_row is None:
+                    raise ValueError("Missing index generation metadata")
+                raw_generation = generation_row["value"]
+                if not isinstance(raw_generation, str):
+                    raise ValueError("Invalid index generation metadata")
+                if not raw_generation.isdigit():
+                    raise ValueError("Invalid index generation metadata")
+                generation = int(raw_generation)
+                if (
+                    generation == self._index_generation
+                    and int(self.index.ntotal) == self._count()
+                ):
+                    return
+            except (TypeError, ValueError, sqlite3.Error, OSError):
+                pass
 
         cur = self._begin_immediate()
         temp: Optional[Path] = None
