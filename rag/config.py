@@ -15,6 +15,7 @@ load_dotenv(BASE_DIR / ".env")
 class Settings:
     # --- Gemini ---
     api_key: str = field(default="", repr=False)
+    gemini_data_processing_acknowledged: bool = field(default=False, repr=False)
     embed_model: str = "gemini-embedding-001"
     gen_model: str = "gemini-2.5-flash"
     embed_dim: int = 768

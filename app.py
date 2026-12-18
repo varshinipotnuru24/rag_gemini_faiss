@@ -20,6 +20,7 @@ from rag.upload_security import (
     validate_upload_size,
     temporary_uploaded_file,
 )
+from rag.privacy import GEMINI_ACKNOWLEDGEMENT_TEXT
 
 st.set_option("server.maxUploadSize", MAX_UPLOAD_BYTES // (1024 * 1024))
 st.set_page_config(page_title="Gemini RAG", page_icon="📚", layout="wide")
@@ -50,7 +51,13 @@ def get_store(index_dir: str, dim: int) -> VectorStore:
     )  # loads persisted FAISS index from disk
 
 
-def get_client(api_key: str, embed_model: str, gen_model: str, dim: int) -> GeminiClient:
+def get_client(
+    api_key: str,
+    embed_model: str,
+    gen_model: str,
+    dim: int,
+    acknowledged: bool = False,
+) -> GeminiClient:
     return GeminiClient(
         replace(
             BASE,
@@ -58,6 +65,7 @@ def get_client(api_key: str, embed_model: str, gen_model: str, dim: int) -> Gemi
             embed_model=embed_model,
             gen_model=gen_model,
             embed_dim=dim,
+            gemini_data_processing_acknowledged=acknowledged,
         )
     )
 
@@ -77,6 +85,7 @@ ss = st.session_state
 ss.setdefault("messages", [])
 ss.setdefault("uploader_key", 0)
 ss.setdefault("ingest_log", [])
+ss.setdefault("gemini_data_processing_acknowledged", False)
 
 try:
     store = get_store(str(BASE.index_dir), BASE.embed_dim)
@@ -102,8 +111,28 @@ with st.sidebar:
         "Privacy: document text and the text of user questions may be sent to Google's Gemini API "
         "for embedding or generation. Local filenames and source metadata are not added to requests."
     )
+    st.warning(
+        "Uploaded document text may be sent to Google's Gemini API to generate embeddings. "
+        "User questions, conversation history, and retrieved document content may be sent to "
+        "Gemini to generate answers. Avoid uploading sensitive or confidential information."
+    )
+    ss.gemini_data_processing_acknowledged = st.checkbox(
+        GEMINI_ACKNOWLEDGEMENT_TEXT,
+        value=ss.gemini_data_processing_acknowledged,
+        key="gemini_data_processing_acknowledgement",
+    )
     gen_model = st.text_input("Generation model", BASE.gen_model)
-    client = get_client(api_key, BASE.embed_model, gen_model, BASE.embed_dim) if api_key else None
+    client = (
+        get_client(
+            api_key,
+            BASE.embed_model,
+            gen_model,
+            BASE.embed_dim,
+            ss.gemini_data_processing_acknowledged,
+        )
+        if api_key and ss.gemini_data_processing_acknowledged
+        else None
+    )
     if not client:
         st.warning("Enter a Gemini API key to ingest and chat.")
 
@@ -127,8 +156,25 @@ with st.sidebar:
         overlap = st.slider("Overlap (sentences)", 0, 3, BASE.overlap_sentences)
         force = st.checkbox("Force re-ingest unchanged files", False)
 
-    if st.button("Ingest", type="primary", disabled=not (files and client), use_container_width=True):
-        cfg = replace(BASE, api_key=api_key, breakpoint_percentile=float(pct), min_chunk_chars=min_c,
+    if st.button(
+        "Ingest",
+        type="primary",
+        disabled=not (
+            files
+            and client
+            and ss.gemini_data_processing_acknowledged
+        ),
+        use_container_width=True,
+    ):
+        if not ss.gemini_data_processing_acknowledged:
+            st.error("Gemini data-processing acknowledgement is required.")
+            st.stop()
+        cfg = replace(
+            BASE,
+            api_key=api_key,
+            gemini_data_processing_acknowledged=True,
+            breakpoint_percentile=float(pct),
+            min_chunk_chars=min_c,
                       max_chunk_chars=max_c, overlap_sentences=overlap,
                       chunking_strategy=chunking_strategy)
         ingestor = IngestionPipeline(store, client, cfg)
@@ -221,8 +267,18 @@ has_docs = stats["chunks"] > 0
 if not has_docs:
     st.info("No documents indexed yet. Upload files in the sidebar (try `data/sample/rag_overview.md`).")
 
-question = st.chat_input("Ask a question about your documents…", disabled=not (client and has_docs))
+question = st.chat_input(
+    "Ask a question about your documents…",
+    disabled=not (
+        client
+        and has_docs
+        and ss.gemini_data_processing_acknowledged
+    ),
+)
 if question:
+    if not ss.gemini_data_processing_acknowledged:
+        st.error("Gemini data-processing acknowledgement is required.")
+        st.stop()
     history = [{"role": m["role"], "content": m["content"]} for m in ss.messages]
     ss.messages.append({"role": "user", "content": question})
     with st.chat_message("user"):
@@ -230,7 +286,12 @@ if question:
 
     with st.chat_message("assistant"):
         try:
-            cfg = replace(BASE, api_key=api_key, gen_model=gen_model)
+            cfg = replace(
+                BASE,
+                api_key=api_key,
+                gen_model=gen_model,
+                gemini_data_processing_acknowledged=True,
+            )
             rag = RAGPipeline(store, client, cfg)
             with st.spinner("Retrieving…"):
                 search_q = rag.condense_question(question, history) if rewrite else question

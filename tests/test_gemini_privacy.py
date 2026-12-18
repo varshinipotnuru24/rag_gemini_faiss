@@ -11,18 +11,30 @@ from rag.gemini_client import GeminiClient, GeminiClientError
 
 class GeminiPrivacyTests(unittest.TestCase):
     def test_missing_api_key_is_rejected_without_secret(self):
-        settings = replace(Settings(), api_key="")
+        settings = replace(
+            Settings(),
+            api_key="",
+            gemini_data_processing_acknowledged=True,
+        )
         with self.assertRaisesRegex(ValueError, "GEMINI_API_KEY is missing"):
             GeminiClient(settings)
 
     def test_placeholder_api_key_is_rejected(self):
-        settings = replace(Settings(), api_key="your_api_key_here")
+        settings = replace(
+            Settings(),
+            api_key="your_api_key_here",
+            gemini_data_processing_acknowledged=True,
+        )
         with self.assertRaisesRegex(ValueError, "GEMINI_API_KEY"):
             GeminiClient(settings)
 
     def test_invalid_api_key_does_not_appear_in_error(self):
         secret = "test-secret-INVALID-123"
-        settings = replace(Settings(), api_key=secret)
+        settings = replace(
+            Settings(),
+            api_key=secret,
+            gemini_data_processing_acknowledged=True,
+        )
         with patch(
             "rag.gemini_client.genai.Client",
             side_effect=RuntimeError(f"invalid credential: {secret}"),
@@ -37,7 +49,11 @@ class GeminiPrivacyTests(unittest.TestCase):
 
     def test_client_repr_does_not_expose_api_key(self):
         secret = "test-secret-repr-123"
-        settings = replace(Settings(), api_key=secret)
+        settings = replace(
+            Settings(),
+            api_key=secret,
+            gemini_data_processing_acknowledged=True,
+        )
         rendered = repr(settings)
         self.assertNotIn(secret, rendered)
         self.assertNotIn("api_key=", rendered)
@@ -48,6 +64,7 @@ class GeminiPrivacyTests(unittest.TestCase):
             Settings(),
             api_key=secret,
             max_retries=1,
+            gemini_data_processing_acknowledged=True,
         )
 
         with patch("rag.gemini_client.genai.Client") as client_factory:
@@ -73,6 +90,7 @@ class GeminiPrivacyTests(unittest.TestCase):
             Settings(),
             api_key="test-secret-timeout",
             max_retries=1,
+            gemini_data_processing_acknowledged=True,
         )
         with patch("rag.gemini_client.genai.Client") as client_factory:
             client_instance = client_factory.return_value
@@ -93,6 +111,7 @@ class GeminiPrivacyTests(unittest.TestCase):
             Settings(),
             api_key="test-secret-status",
             max_retries=1,
+            gemini_data_processing_acknowledged=True,
         )
 
         class MockAPIError(Exception):

@@ -19,6 +19,7 @@ from rag.gemini_client import GeminiClient
 from rag.loaders import SUPPORTED_EXTENSIONS
 from rag.pipeline import IngestionPipeline
 from rag.store import VectorStore
+from rag.privacy import confirm_gemini_processing_cli
 
 
 def main() -> int:
@@ -33,6 +34,11 @@ def main() -> int:
         choices=["fixed", "sentence", "recursive", "semantic"],
         default=None,
         help="Chunking strategy (default from CHUNKING_STRATEGY)",
+    )
+    ap.add_argument(
+        "--acknowledge-gemini",
+        action="store_true",
+        help="Acknowledge that document text may be sent to Google's Gemini API",
     )
     args = ap.parse_args()
 
@@ -73,6 +79,14 @@ def main() -> int:
             files.append(p)
         else:
             print(f"! not found: {p}")
+
+    if files:
+        acknowledged = args.acknowledge_gemini or confirm_gemini_processing_cli()
+        if not acknowledged:
+            print("Gemini data-processing acknowledgement was not provided. Ingestion cancelled.")
+            store.close()
+            return 2
+        s = replace(s, gemini_data_processing_acknowledged=True)
 
     try:
         pipeline = IngestionPipeline(store, GeminiClient(s), s)

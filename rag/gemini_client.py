@@ -11,6 +11,7 @@ from google import genai
 from google.genai import errors, types
 
 from .config import Settings
+from .privacy import GeminiConsentRequired, require_gemini_consent
 
 log = logging.getLogger(__name__)
 
@@ -24,6 +25,9 @@ class GeminiClientError(RuntimeError):
 class GeminiClient:
     def __init__(self, settings: Settings):
         api_key = settings.api_key
+        require_gemini_consent(
+            getattr(settings, "gemini_data_processing_acknowledged", False)
+        )
         if not isinstance(api_key, str) or not api_key:
             raise ValueError("GEMINI_API_KEY is missing. Put it in .env or enter it in the UI.")
         if api_key.strip() != api_key:
