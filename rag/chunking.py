@@ -20,6 +20,9 @@ import numpy as np
 
 _SENT_SPLIT = re.compile(r"(?<=[.!?])\s+")
 _PARA_SPLIT = re.compile(r"\n\s*\n")
+_RECURSIVE_SENTENCE_END = re.compile(
+    r'[.!?][\'"”’)\]}]*(?=\s|$)'
+)
 
 EmbedFn = Callable[[list[str]], np.ndarray]  # must return L2-normalised rows
 
@@ -71,10 +74,18 @@ class SentenceChunker:
         max_chunk_chars: int = 1800,
         overlap_sentences: int = 1,
     ):
+        if isinstance(min_chunk_chars, bool) or not isinstance(min_chunk_chars, int):
+            raise TypeError("min_chunk_chars must be a positive integer")
         if min_chunk_chars < 1:
             raise ValueError("min_chunk_chars must be greater than zero")
+        if isinstance(max_chunk_chars, bool) or not isinstance(max_chunk_chars, int):
+            raise TypeError("max_chunk_chars must be a positive integer")
+        if max_chunk_chars < 1:
+            raise ValueError("max_chunk_chars must be greater than zero")
         if max_chunk_chars < min_chunk_chars:
             raise ValueError("max_chunk_chars must be >= min_chunk_chars")
+        if isinstance(overlap_sentences, bool) or not isinstance(overlap_sentences, int):
+            raise TypeError("overlap_sentences must be a non-negative integer")
         if overlap_sentences < 0:
             raise ValueError("overlap_sentences must be non-negative")
         self.min_chars = min_chunk_chars
@@ -82,6 +93,8 @@ class SentenceChunker:
         self.overlap = overlap_sentences
 
     def split(self, text: str) -> list[str]:
+        if not isinstance(text, str):
+            raise TypeError("text must be a string")
         sentences = split_sentences(text, self.max_chars)
         if not sentences:
             return []
@@ -95,14 +108,33 @@ class SentenceChunker:
         if current:
             groups.append(current)
 
-        if len(groups) > 1:
-            for i in range(len(groups) - 1):
-                if _chars(groups[i]) < self.min_chars:
-                    continue
+        merged: list[list[str]] = []
+        for group in groups:
+            if (
+                merged
+                and (_chars(merged[-1]) < self.min_chars or _chars(group) < self.min_chars)
+                and _chars(merged[-1] + group) <= self.max_chars
+            ):
+                merged[-1] = merged[-1] + group
+            else:
+                merged.append(group)
+        if (
+            len(merged) > 1
+            and _chars(merged[-1]) < self.min_chars
+            and _chars(merged[-2] + merged[-1]) <= self.max_chars
+        ):
+            merged[-2] = merged[-2] + merged.pop()
 
-        chunks = []
-        for i, group in enumerate(groups):
-            prefix = groups[i - 1][-self.overlap:] if i > 0 and self.overlap else []
+        chunks: list[str] = []
+        for i, group in enumerate(merged):
+            prefix: list[str] = []
+            if i > 0 and self.overlap:
+                available = merged[i - 1][-self.overlap:]
+                for candidate_count in range(len(available), 0, -1):
+                    candidate_prefix = available[-candidate_count:]
+                    if _chars(candidate_prefix + group) <= self.max_chars:
+                        prefix = candidate_prefix
+                        break
             chunks.append(" ".join(prefix + group).strip())
         return chunks
 
@@ -115,68 +147,94 @@ class RecursiveCharacterChunker:
         chunk_size: int = 1000,
         chunk_overlap: int = 100,
         separators: Optional[list[str]] = None,
+        *,
+        overlap: Optional[int] = None,
     ):
+        if isinstance(chunk_size, bool) or not isinstance(chunk_size, int):
+            raise TypeError("chunk_size must be a positive integer")
         if chunk_size <= 0:
-            raise ValueError("chunk_size must be greater than zero")
+            raise ValueError("chunk_size must be a positive integer")
+
+        if overlap is not None:
+            if chunk_overlap != 100 and chunk_overlap != overlap:
+                raise ValueError("overlap and chunk_overlap must not conflict")
+            chunk_overlap = overlap
+        if isinstance(chunk_overlap, bool) or not isinstance(chunk_overlap, int):
+            raise TypeError("overlap must be a non-negative integer smaller than chunk_size")
         if chunk_overlap < 0 or chunk_overlap >= chunk_size:
             raise ValueError("chunk_overlap must be non-negative and smaller than chunk_size")
         self.chunk_size = chunk_size
         self.chunk_overlap = chunk_overlap
-        self.separators = separators or ["\n\n", "\n", ". ", " ", ""]
+
+        if separators is None:
+            self.separators = ["\n\n", "\n", ". ", " ", ""]
+        else:
+            if not isinstance(separators, list):
+                raise TypeError("separators must be a list of strings")
+            if any(not isinstance(separator, str) for separator in separators):
+                raise TypeError("separators must contain only strings")
+            if "" in separators and separators[-1] != "":
+                raise ValueError("the character separator '' must be last")
+            self.separators = separators or [""]
 
     def split(self, text: str) -> list[str]:
-        text = text.strip()
-        if not text:
+        if not isinstance(text, str):
+            raise TypeError("text must be a string")
+        if not text or text.isspace():
             return []
-        pieces = self._split_text(text, self.separators)
-        return self._merge(pieces)
 
-    def _split_text(self, text: str, separators: list[str]) -> list[str]:
-        if len(text) <= self.chunk_size:
-            return [text]
-        separator = separators[0] if separators else ""
-        remaining = separators[1:] if separators else []
-        if separator:
-            parts = text.split(separator)
-        else:
-            parts = [text[i:i + self.chunk_size] for i in range(0, len(text), self.chunk_size)]
-
-        result: list[str] = []
-        for part in parts:
-            if len(part) <= self.chunk_size:
-                result.append(part.strip())
-            elif remaining:
-                result.extend(self._split_text(part, remaining))
-            else:
-                result.extend(part[i:i + self.chunk_size].strip()
-                              for i in range(0, len(part), self.chunk_size))
-        return [p for p in result if p]
-
-    def _merge(self, pieces: list[str]) -> list[str]:
         chunks: list[str] = []
-        current = ""
-        for piece in pieces:
-            candidate = f"{current} {piece}".strip() if current else piece
-            if len(candidate) <= self.chunk_size:
-                current = candidate
-            else:
-                if current:
-                    chunks.append(current)
-                current = piece
-        if current:
-            chunks.append(current)
+        start = 0
+        text_length = len(text)
 
-        if self.chunk_overlap and len(chunks) > 1:
-            overlapped = []
-            for i, chunk in enumerate(chunks):
-                if i == 0:
-                    overlapped.append(chunk)
-                    continue
-                tail = chunks[i - 1][-self.chunk_overlap:].strip()
-                merged = f"{tail} {chunk}".strip()
-                overlapped.append(merged if len(merged) <= self.chunk_size * 2 else chunk)
-            chunks = overlapped
+        while start < text_length:
+            if text_length - start <= self.chunk_size:
+                chunks.append(text[start:text_length])
+                break
+
+            window_end = start + self.chunk_size
+            end = self._natural_boundary(text, start, window_end)
+            chunks.append(text[start:end])
+
+            if end >= text_length:
+                break
+            start = end - self.chunk_overlap
+            if start < 0:
+                start = 0
         return chunks
+
+    def _natural_boundary(self, text: str, start: int, window_end: int) -> int:
+        lower = start + self.chunk_overlap
+
+        for separator in self.separators:
+            if separator == "":
+                break
+
+            if separator in {"\n\n", "\n"}:
+                pos = text.rfind(separator, lower, window_end)
+                if pos >= lower:
+                    end = pos + len(separator)
+                    if end - start > self.chunk_overlap:
+                        return end
+                continue
+
+            if separator in {". ", "! ", "? ", ".\n", "!\n", "?\n"}:
+                matches = list(
+                    _RECURSIVE_SENTENCE_END.finditer(text, lower, window_end)
+                )
+                if matches:
+                    end = matches[-1].end()
+                    if end <= window_end and end - start > self.chunk_overlap:
+                        return end
+                continue
+
+            pos = text.rfind(separator, lower, window_end)
+            if pos >= lower:
+                end = pos + len(separator)
+                if end <= window_end and end - start > self.chunk_overlap:
+                    return end
+
+        return window_end
 
 
 def _chars(sentences: list[str]) -> int:
@@ -184,22 +242,45 @@ def _chars(sentences: list[str]) -> int:
 
 
 def split_sentences(text: str, max_chars: int = 1800) -> list[str]:
+    if not isinstance(text, str):
+        raise TypeError("text must be a string")
+    if isinstance(max_chars, bool) or not isinstance(max_chars, int):
+        raise TypeError("max_chars must be a positive integer")
+    if max_chars <= 0:
+        raise ValueError("max_chars must be greater than zero")
+    if not text or text.isspace():
+        return []
+
     sentences: list[str] = []
     for para in _PARA_SPLIT.split(text):
         para = re.sub(r"\s+", " ", para).strip()
         if not para:
             continue
-        for s in _SENT_SPLIT.split(para):
-            s = s.strip()
-            if not s:
+
+        pieces: list[str] = []
+        start = 0
+        for match in _RECURSIVE_SENTENCE_END.finditer(para):
+            end = match.end()
+            if end > start:
+                pieces.append(para[start:end].strip())
+                start = end
+                while start < len(para) and para[start].isspace():
+                    start += 1
+        if start < len(para):
+            pieces.append(para[start:].strip())
+
+        for sentence in pieces:
+            if not sentence:
                 continue
-            while len(s) > max_chars:  # hard-split pathological sentences
-                cut = s.rfind(" ", 0, max_chars)
+            while len(sentence) > max_chars:
+                cut = sentence.rfind(" ", 0, max_chars)
                 cut = cut if cut > 0 else max_chars
-                sentences.append(s[:cut].strip())
-                s = s[cut:].strip()
-            if s:
-                sentences.append(s)
+                pieces_chunk = sentence[:cut].strip()
+                if pieces_chunk:
+                    sentences.append(pieces_chunk)
+                sentence = sentence[cut:].strip()
+            if sentence:
+                sentences.append(sentence)
     return sentences
 
 
@@ -214,8 +295,37 @@ class SemanticChunker:
         max_chunk_chars: int = 1800,
         overlap_sentences: int = 1,
     ):
+        if not callable(embed_fn):
+            raise TypeError("embed_fn must be callable")
+
+        if isinstance(breakpoint_percentile, bool) or not isinstance(
+            breakpoint_percentile, (int, float)
+        ):
+            raise TypeError("breakpoint_percentile must be a number")
+        percentile = float(breakpoint_percentile)
+        if not np.isfinite(percentile):
+            raise ValueError("breakpoint_percentile must be finite")
+        if not 0.0 <= percentile <= 100.0:
+            raise ValueError("breakpoint_percentile must be between 0 and 100")
+
+        integer_parameters = {
+            "buffer_size": (buffer_size, 0),
+            "min_chunk_chars": (min_chunk_chars, 1),
+            "max_chunk_chars": (max_chunk_chars, 1),
+            "overlap_sentences": (overlap_sentences, 0),
+        }
+        for name, (value, minimum) in integer_parameters.items():
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise TypeError(f"{name} must be an integer")
+            if value < minimum:
+                raise ValueError(
+                    f"{name} must be {'non-negative' if minimum == 0 else 'greater than zero'}"
+                )
+        if min_chunk_chars > max_chunk_chars:
+            raise ValueError("min_chunk_chars must be <= max_chunk_chars")
+
         self.embed_fn = embed_fn
-        self.percentile = breakpoint_percentile
+        self.percentile = percentile
         self.buffer = buffer_size
         self.min_chars = min_chunk_chars
         self.max_chars = max_chunk_chars
@@ -223,11 +333,16 @@ class SemanticChunker:
 
     # ------------------------------------------------------------------ public
     def split(self, text: str) -> list[str]:
+        if not isinstance(text, str):
+            raise TypeError("text must be a string")
+        if not text or text.isspace():
+            return []
         sentences = split_sentences(text, self.max_chars)
         if not sentences:
             return []
         if len(sentences) < 3:
-            return [" ".join(sentences)]
+            chunks = [" ".join(sentences)]
+            return self._fit_rendered_chunks(chunks)
         groups = self._semantic_groups(sentences)
         groups = self._enforce_sizes(groups)
         return self._render(groups)
@@ -236,7 +351,34 @@ class SemanticChunker:
     def _semantic_groups(self, sentences: list[str]) -> list[list[str]]:
         n, b = len(sentences), self.buffer
         windows = [" ".join(sentences[max(0, i - b) : min(n, i + b + 1)]) for i in range(n)]
-        emb = self.embed_fn(windows)
+        try:
+            emb = np.asarray(self.embed_fn(windows))
+        except Exception as exc:
+            raise RuntimeError("Embedding function failed") from exc
+
+        if emb.ndim != 2:
+            raise ValueError("Embedding output must be a 2-dimensional numeric array")
+        if emb.shape[0] != n:
+            raise ValueError(
+                f"Embedding output must contain {n} embeddings, got {emb.shape[0]}"
+            )
+        if emb.shape[1] == 0:
+            raise ValueError("Embedding vectors must have a positive dimension")
+        if np.issubdtype(emb.dtype, np.complexfloating):
+            raise TypeError("Embedding output must contain real numeric values")
+        if not np.issubdtype(emb.dtype, np.number):
+            raise TypeError("Embedding output must contain numeric values")
+
+        try:
+            emb = np.ascontiguousarray(emb, dtype=np.float32)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise TypeError("Embedding output must contain float-compatible values") from exc
+        if not np.isfinite(emb).all():
+            raise ValueError("Embedding output contains NaN or infinite values")
+
+        norms = np.linalg.norm(emb, axis=1, keepdims=True)
+        safe_norms = np.where(norms == 0.0, 1.0, norms)
+        emb = emb / safe_norms
         distances = 1.0 - np.einsum("ij,ij->i", emb[:-1], emb[1:])
         threshold = np.percentile(distances, self.percentile)
 
@@ -277,9 +419,34 @@ class SemanticChunker:
     def _render(self, groups: list[list[str]]) -> list[str]:
         chunks = []
         for i, g in enumerate(groups):
-            prefix = groups[i - 1][-self.overlap :] if (i > 0 and self.overlap > 0) else []
-            chunks.append(" ".join(prefix + g))
-        return chunks
+            prefix = (
+                groups[i - 1][-self.overlap :]
+                if i > 0 and self.overlap > 0
+                else []
+            )
+            candidate = " ".join(prefix + g)
+            if len(candidate) <= self.max_chars:
+                chunks.append(candidate)
+                continue
+
+            candidate_groups = prefix + g
+            while candidate_groups:
+                candidate = " ".join(candidate_groups)
+                if len(candidate) <= self.max_chars:
+                    break
+                candidate_groups = candidate_groups[1:]
+            if candidate_groups:
+                chunks.append(" ".join(candidate_groups))
+        return self._fit_rendered_chunks(chunks)
+
+    def _fit_rendered_chunks(self, chunks: list[str]) -> list[str]:
+        fitted: list[str] = []
+        for chunk in chunks:
+            start = 0
+            while start < len(chunk):
+                fitted.append(chunk[start:start + self.max_chars])
+                start += self.max_chars
+        return fitted
 
 
 def create_chunker(
@@ -291,10 +458,19 @@ def create_chunker(
     min_chunk_chars: int = 300,
     max_chunk_chars: int = 1800,
     overlap_sentences: int = 1,
+    chunk_size: Optional[int] = None,
+    overlap: Optional[int] = None,
+    chunk_overlap: Optional[int] = None,
 ):
     """Create a chunker from a strategy name."""
-    strategy = strategy.strip().lower()
+    if not isinstance(strategy, str):
+        raise TypeError("strategy must be a string")
+    normalized_name = strategy.strip().lower()
+    if not normalized_name:
+        raise ValueError("chunking strategy must not be empty")
+
     aliases = {
+        "fixed": "fixed",
         "fixed_size": "fixed",
         "character": "fixed",
         "sentence": "sentence",
@@ -302,16 +478,53 @@ def create_chunker(
         "recursive": "recursive",
         "semantic": "semantic",
     }
-    normalized = aliases.get(strategy)
+    normalized = aliases.get(normalized_name)
     if normalized is None:
         raise ValueError(
-            f"Unknown chunking strategy '{strategy}'. "
+            f"Unknown chunking strategy '{normalized_name}'. "
             "Choose fixed, sentence, recursive, or semantic."
         )
+
+    if isinstance(overlap_sentences, bool) or not isinstance(overlap_sentences, int):
+        raise TypeError("overlap_sentences must be an integer")
+    if overlap_sentences < 0:
+        raise ValueError("overlap_sentences must be non-negative")
+
+    if normalized in {"sentence", "semantic"}:
+        if isinstance(min_chunk_chars, bool) or not isinstance(min_chunk_chars, int):
+            raise TypeError("min_chunk_chars must be an integer")
+        if isinstance(max_chunk_chars, bool) or not isinstance(max_chunk_chars, int):
+            raise TypeError("max_chunk_chars must be an integer")
+        if min_chunk_chars < 1:
+            raise ValueError("min_chunk_chars must be greater than zero")
+        if max_chunk_chars < min_chunk_chars:
+            raise ValueError("max_chunk_chars must be >= min_chunk_chars")
+
+    character_size = chunk_size if chunk_size is not None else max_chunk_chars
+    character_overlap = overlap if overlap is not None else chunk_overlap
+    if normalized in {"fixed", "recursive"}:
+        if isinstance(character_size, bool) or not isinstance(character_size, int):
+            raise TypeError("chunk_size must be an integer")
+        if character_size < 1:
+            raise ValueError("chunk_size must be greater than zero")
+        if overlap is not None and chunk_overlap is not None and overlap != chunk_overlap:
+            raise ValueError("overlap and chunk_overlap must not conflict")
+        if character_overlap is None:
+            character_overlap = min(
+                overlap_sentences * 100,
+                character_size - 1,
+            )
+        if isinstance(character_overlap, bool) or not isinstance(character_overlap, int):
+            raise TypeError("overlap must be an integer")
+        if character_overlap < 0 or character_overlap >= character_size:
+            raise ValueError(
+                "overlap must be non-negative and smaller than chunk_size"
+            )
+
     if normalized == "fixed":
         return FixedSizeChunker(
-            chunk_size=max_chunk_chars,
-            overlap=min(overlap_sentences * 100, max_chunk_chars - 1),
+            chunk_size=character_size,
+            overlap=character_overlap,
         )
     if normalized == "sentence":
         return SentenceChunker(
@@ -321,8 +534,8 @@ def create_chunker(
         )
     if normalized == "recursive":
         return RecursiveCharacterChunker(
-            chunk_size=max_chunk_chars,
-            chunk_overlap=min(overlap_sentences * 100, max_chunk_chars - 1),
+            chunk_size=character_size,
+            chunk_overlap=character_overlap,
         )
     if embed_fn is None:
         raise ValueError("An embedding function is required for semantic chunking")

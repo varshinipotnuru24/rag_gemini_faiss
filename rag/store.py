@@ -17,6 +17,12 @@ from typing import Optional
 import faiss
 import numpy as np
 
+from .storage_security import (
+    apply_private_permissions,
+    prepare_private_directory,
+    secure_storage_files,
+)
+
 
 @dataclass
 class Chunk:
@@ -29,12 +35,21 @@ class Chunk:
 
 
 class VectorStore:
-    def __init__(self, index_dir: Path, dim: int):
+    def __init__(
+        self,
+        index_dir: Path,
+        dim: int,
+        *,
+        data_root: Optional[Path] = None,
+    ):
         if isinstance(dim, bool) or not isinstance(dim, int) or dim <= 0:
             raise ValueError("dim must be a positive integer")
 
-        self.dir = Path(index_dir)
-        self.dir.mkdir(parents=True, exist_ok=True)
+        if data_root is not None:
+            data_root = prepare_private_directory(data_root)
+            self.dir = prepare_private_directory(index_dir, base_dir=data_root)
+        else:
+            self.dir = prepare_private_directory(index_dir)
         self.dim = dim
         self.index_path = self.dir / "faiss.index"
         self.lock = threading.RLock()
@@ -45,6 +60,7 @@ class VectorStore:
         )
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA busy_timeout=30000")
+        secure_storage_files(self.dir)
         self._closed = False
         self._index_generation = 0
         self._corpus_hash = ""
@@ -143,6 +159,7 @@ class VectorStore:
             values.items(),
         )
         self.conn.commit()
+        secure_storage_files(self.dir)
 
     def _meta_int(self, key: str, default: int = 0) -> int:
         row = self.conn.execute(
@@ -278,6 +295,7 @@ class VectorStore:
         )
         os.close(fd)
         temp = Path(temp_name)
+        apply_private_permissions(temp)
         try:
             faiss.write_index(candidate, str(temp))
             try:
@@ -299,6 +317,8 @@ class VectorStore:
     def _replace_candidate(self, candidate: faiss.Index, temp: Path) -> None:
         try:
             os.replace(temp, self.index_path)
+            apply_private_permissions(self.index_path)
+            apply_private_permissions(self.index_path)
             try:
                 directory_fd = os.open(str(self.dir), os.O_RDONLY)
                 try:
@@ -351,6 +371,8 @@ class VectorStore:
                 temp = self._write_candidate_temp(idx)
                 try:
                     os.replace(temp, self.index_path)
+                    apply_private_permissions(self.index_path)
+                    apply_private_permissions(self.index_path)
                     try:
                         directory_fd = os.open(str(self.dir), os.O_RDONLY)
                         try:
@@ -744,8 +766,11 @@ class VectorStore:
         sha256: str,
         pieces: list[dict],
         embeddings: np.ndarray,
+        force: bool = False,
     ) -> int:
         """Insert or replace a document.  A duplicate SHA is a no-op."""
+        if not isinstance(force, bool):
+            raise TypeError("force must be a boolean")
         if not isinstance(name, str) or not name.strip():
             raise ValueError("Document name must not be empty")
         if not isinstance(sha256, str) or not sha256:
@@ -763,6 +788,8 @@ class VectorStore:
                     (name,),
                 ).fetchone()
                 if (
+                    not force
+                    and
                     existing is not None
                     and existing["sha256"] == sha256
                     and existing["n_chunks"] == len(pieces)

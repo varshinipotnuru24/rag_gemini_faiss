@@ -2,30 +2,64 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import logging
 from pathlib import Path
+import re
 
 import streamlit as st
-import re
 
 from rag.config import Settings
 from rag.gemini_client import GeminiClient
 from rag.loaders import SUPPORTED_EXTENSIONS
 from rag.pipeline import IngestionPipeline, RAGPipeline
 from rag.store import VectorStore
+from rag.upload_security import (
+    MAX_UPLOAD_BYTES,
+    sanitize_upload_filename,
+    sanitize_server_diagnostic,
+    validate_upload_size,
+    temporary_uploaded_file,
+)
 
+st.set_option("server.maxUploadSize", MAX_UPLOAD_BYTES // (1024 * 1024))
 st.set_page_config(page_title="Gemini RAG", page_icon="📚", layout="wide")
 BASE = Settings.from_env()
+
+log = logging.getLogger(__name__)
+
+
+def _server_diagnostic(exc: Exception, secrets: tuple[str, ...] = ()) -> str:
+    return sanitize_server_diagnostic(exc, secrets)
+
+
+def _public_upload_error(exc: Exception) -> str:
+    if isinstance(exc, ValueError):
+        message = str(exc)
+        if "upload" in message.lower() or "filename" in message.lower():
+            return message
+    return "The uploaded file could not be processed."
 
 
 # --------------------------------------------------------------------------- cached resources
 @st.cache_resource(show_spinner=False)
 def get_store(index_dir: str, dim: int) -> VectorStore:
-    return VectorStore(Path(index_dir), dim)  # loads persisted FAISS index from disk
+    return VectorStore(
+        Path(index_dir),
+        dim,
+        data_root=BASE.data_dir,
+    )  # loads persisted FAISS index from disk
 
 
-@st.cache_resource(show_spinner=False)
 def get_client(api_key: str, embed_model: str, gen_model: str, dim: int) -> GeminiClient:
-    return GeminiClient(replace(BASE, api_key=api_key, embed_model=embed_model, gen_model=gen_model, embed_dim=dim))
+    return GeminiClient(
+        replace(
+            BASE,
+            api_key=api_key,
+            embed_model=embed_model,
+            gen_model=gen_model,
+            embed_dim=dim,
+        )
+    )
 
 
 def render_sources(sources: list[dict]) -> None:
@@ -47,7 +81,12 @@ ss.setdefault("ingest_log", [])
 try:
     store = get_store(str(BASE.index_dir), BASE.embed_dim)
 except ValueError as e:  # embedding-dimension mismatch with persisted index
-    st.error(str(e))
+    log.error(
+        "Vector store initialization failed exception=%s diagnostic=%s",
+        type(e).__name__,
+        _server_diagnostic(e),
+    )
+    st.error("The existing vector store is incompatible with this configuration.")
     st.stop()
 
 # --------------------------------------------------------------------------- sidebar
@@ -59,6 +98,10 @@ with st.sidebar:
         "Gemini API key", type="password", placeholder="loaded from .env" if BASE.api_key else "paste key",
         help="Free key: https://aistudio.google.com/apikey",
     ) or BASE.api_key
+    st.caption(
+        "Privacy: document text and the text of user questions may be sent to Google's Gemini API "
+        "for embedding or generation. Local filenames and source metadata are not added to requests."
+    )
     gen_model = st.text_input("Generation model", BASE.gen_model)
     client = get_client(api_key, BASE.embed_model, gen_model, BASE.embed_dim) if api_key else None
     if not client:
@@ -91,23 +134,49 @@ with st.sidebar:
         ingestor = IngestionPipeline(store, client, cfg)
         BASE.uploads_dir.mkdir(parents=True, exist_ok=True)
         bar = st.progress(0.0)
-        log = []
+        ingest_messages = []
         for f in files:
-            safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", Path(f.name).name)[-255:]
-            if not safe_name or safe_name in {".", ".."}:
-                log.append(f"❌ {f.name}: invalid filename")
-                continue
-            dest = BASE.uploads_dir / safe_name
-            dest.write_bytes(f.getbuffer())
             try:
-                res = ingestor.ingest_path(
-                    dest, force=force,
-                    progress=lambda stage, frac, n=f.name: bar.progress(min(max(frac, 0.0), 1.0), text=f"{n}: {stage}"),
+                safe_name = sanitize_upload_filename(f.name)
+                validate_upload_size(f)
+            except ValueError as e:
+                ingest_messages.append(
+                    f"❌ Upload: {_public_upload_error(e)}"
                 )
-                log.append(f"{'✅' if res.status == 'ingested' else '⏭️'} {res.name}: {res.status} ({res.n_chunks} chunks)")
+                ss.ingest_log = ingest_messages
+                continue
+
+            try:
+                with temporary_uploaded_file(
+                    f,
+                    BASE.uploads_dir,
+                    safe_name,
+                ) as dest:
+                    res = ingestor.ingest_path(
+                        dest,
+                        name=safe_name,
+                        force=force,
+                        progress=lambda stage, frac, n=safe_name: bar.progress(
+                            min(max(frac, 0.0), 1.0),
+                            text=f"{n}: {stage}",
+                        ),
+                    )
+                ingest_messages.append(
+                    f"{'✅' if res.status == 'ingested' else '⏭️'} "
+                    f"{res.name}: {res.status} ({res.n_chunks} chunks)"
+                )
             except Exception as e:
-                log.append(f"❌ {f.name}: {e}")
-        ss.ingest_log = log
+                diagnostic = _server_diagnostic(e, (api_key,))
+                log.error(
+                    "Upload ingestion failed name=%r exception=%s diagnostic=%s",
+                    safe_name,
+                    type(e).__name__,
+                    diagnostic,
+                )
+                ingest_messages.append(
+                    f"❌ {safe_name}: {_public_upload_error(e)}"
+                )
+        ss.ingest_log = ingest_messages
         ss.uploader_key += 1
         st.rerun()
 
@@ -119,11 +188,10 @@ with st.sidebar:
     st.caption(f"{stats['documents']} docs · {stats['chunks']} chunks · dim {stats['dim']} · persisted in `{BASE.index_dir.name}/`")
     for d in store.list_documents():
         c1, c2 = st.columns([5, 1])
-        c1.markdown(f"**{d['name']}**  \n<small>{d['n_chunks']} chunks</small>", unsafe_allow_html=True)
+        c1.markdown(f"**{d['name']}**  \n<small>{d['n_chunks']} chunks</small>")
         if c2.button("🗑", key=f"del_{d['doc_id']}", help="Delete from index"):
             store.delete_document(d["name"])
-            (BASE.uploads_dir / d["name"]).unlink(missing_ok=True)
-            st.rerun()
+            st.rerun()()
     if st.button("↻ Reload index from disk", use_container_width=True):
         store.reload()
         st.rerun()
@@ -175,5 +243,11 @@ if question:
                 render_sources(sources)
             ss.messages.append({"role": "assistant", "content": answer, "sources": sources})
         except Exception as e:
-            st.error(f"Request failed: {e}")
+            diagnostic = _server_diagnostic(e, (api_key,))
+            log.error(
+                "RAG request failed exception=%s diagnostic=%s",
+                type(e).__name__,
+                diagnostic,
+            )
+            st.error("The request could not be completed.")
             st.caption("On the free tier this is often a rate limit (429). Wait a minute, or use a lighter model such as gemini-2.5-flash-lite.")

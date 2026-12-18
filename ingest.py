@@ -31,34 +31,39 @@ def main() -> int:
     ap.add_argument(
         "--chunking",
         choices=["fixed", "sentence", "recursive", "semantic"],
-        default="semantic",
-        help="Chunking strategy (default semantic)",
+        default=None,
+        help="Chunking strategy (default from CHUNKING_STRATEGY)",
     )
     args = ap.parse_args()
 
     s = Settings.from_env()
-    store = VectorStore(s.index_dir, s.embed_dim)
+    store = VectorStore(s.index_dir, s.embed_dim, data_root=s.data_dir)
 
     if args.list:
         for d in store.list_documents():
             print(f"{d['name']:50s} {d['n_chunks']:5d} chunks   {d['created_at']}")
         print(store.stats())
+        store.close()
         return 0
 
     if args.delete:
-        print("Deleted." if store.delete_document(args.delete) else "Not found.")
+        deleted = store.delete_document(args.delete)
+        store.close()
+        print("Deleted." if deleted else "Not found.")
         return 0
 
     if not args.paths:
         ap.print_help()
+        store.close()
         return 1
 
-    if args.percentile:
+    if args.percentile is not None:
         from dataclasses import replace
         if not 50 <= args.percentile <= 99:
             ap.error("--percentile must be between 50 and 99")
         s = replace(s, breakpoint_percentile=args.percentile)
-    s = replace(s, chunking_strategy=args.chunking)
+    if args.chunking is not None:
+        s = replace(s, chunking_strategy=args.chunking)
 
     files: list[Path] = []
     for p in map(Path, args.paths):
@@ -69,24 +74,27 @@ def main() -> int:
         else:
             print(f"! not found: {p}")
 
-    pipeline = IngestionPipeline(store, GeminiClient(s), s)
-    for f in files:
-        last = {"stage": ""}
+    try:
+        pipeline = IngestionPipeline(store, GeminiClient(s), s)
+        for f in files:
+            last = {"stage": ""}
 
-        def progress(stage: str, frac: float) -> None:
-            if stage != last["stage"]:
-                last["stage"] = stage
-                print(f"   {frac * 100:5.1f}%  {stage}", flush=True)
+            def progress(stage: str, frac: float) -> None:
+                if stage != last["stage"]:
+                    last["stage"] = stage
+                    print(f"   {frac * 100:5.1f}%  {stage}", flush=True)
 
-        print(f"-> {f}")
-        try:
-            res = pipeline.ingest_path(f, force=args.force, progress=progress)
-            print(f"   {res.status}: {res.n_chunks} chunks")
-        except Exception as e:  # keep going on bad files
-            print(f"   ERROR: {e}")
+            print(f"-> {f}")
+            try:
+                res = pipeline.ingest_path(f, force=args.force, progress=progress)
+                print(f"   {res.status}: {res.n_chunks} chunks")
+            except Exception as e:  # keep going on bad files
+                print(f"   ERROR: {type(e).__name__}")
 
-    print(store.stats())
-    return 0
+        print(store.stats())
+        return 0
+    finally:
+        store.close()
 
 
 if __name__ == "__main__":

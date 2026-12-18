@@ -17,14 +17,43 @@ log = logging.getLogger(__name__)
 _RETRY_HINT = re.compile(r"retry(?:\s+in|Delay\W+)\s*([\d.]+)\s*s", re.IGNORECASE)
 
 
+class GeminiClientError(RuntimeError):
+    """Safe, user-facing Gemini API error."""
+
+
 class GeminiClient:
     def __init__(self, settings: Settings):
-        if not settings.api_key:
+        api_key = settings.api_key
+        if not isinstance(api_key, str) or not api_key:
             raise ValueError("GEMINI_API_KEY is missing. Put it in .env or enter it in the UI.")
+        if api_key.strip() != api_key:
+            raise ValueError("GEMINI_API_KEY is invalid.")
+        if any(ord(char) < 33 or ord(char) > 126 for char in api_key):
+            raise ValueError("GEMINI_API_KEY is invalid.")
+        if api_key.lower() in {"your_api_key_here", "changeme", "replace-me"}:
+            raise ValueError("GEMINI_API_KEY is missing. Put in .env or enter it in the UI.")
         self.s = settings
         self.dim = settings.embed_dim
-        self.client = genai.Client(api_key=settings.api_key)
+        try:
+            self.client = genai.Client(api_key=settings.api_key)
+        except Exception:
+            raise GeminiClientError("Gemini client initialization failed.") from None
         self._last_embed_call = 0.0
+
+    @staticmethod
+    def _safe_api_error(exc: Exception) -> GeminiClientError:
+        code = getattr(exc, "code", None)
+        if code in (401, 403):
+            return GeminiClientError("Gemini authentication failed.")
+        if code == 429:
+            return GeminiClientError("Gemini rate limit reached. Please retry later.")
+        if code in (408, 504):
+            return GeminiClientError("Gemini request timed out.")
+        if code in (500, 502, 503):
+            return GeminiClientError("Gemini service is temporarily unavailable.")
+        if isinstance(exc, (TimeoutError, ConnectionError)):
+            return GeminiClientError("Gemini request timed out or the network was unavailable.")
+        return GeminiClientError("Gemini request failed.")
 
     # ------------------------------------------------------------------ retry helpers
     @staticmethod
@@ -43,11 +72,22 @@ class GeminiClient:
                 return fn()
             except errors.APIError as e:
                 if not self._retryable(e) or attempt == self.s.max_retries - 1:
-                    raise
+                    raise self._safe_api_error(e) from None
                 wait = self._server_delay(e) or delay
-                log.warning("Gemini API %s - retrying in %.1fs (attempt %d)", e.code, wait, attempt + 1)
+                log.warning(
+                    "Gemini API status=%s retrying_in=%.1fs attempt=%d",
+                    getattr(e, "code", "unknown"),
+                    wait,
+                    attempt + 1,
+                )
                 time.sleep(wait)
                 delay = min(delay * 2, 60)
+            except (TimeoutError, ConnectionError, OSError) as exc:
+                log.warning("Gemini API request failed status=network")
+                raise self._safe_api_error(exc) from None
+            except Exception:
+                log.warning("Gemini API request failed status=unknown")
+                raise GeminiClientError("Gemini request failed.") from None
 
     # ------------------------------------------------------------------ embeddings
     def embed(
@@ -118,8 +158,18 @@ class GeminiClient:
                 return
             except errors.APIError as e:
                 if started or not self._retryable(e) or attempt == self.s.max_retries - 1:
-                    raise
+                    raise self._safe_api_error(e) from None
                 wait = self._server_delay(e) or delay
-                log.warning("Gemini API %s - retrying in %.1fs", e.code, wait)
+                log.warning(
+                    "Gemini streaming API status=%s retrying_in=%.1fs",
+                    getattr(e, "code", "unknown"),
+                    wait,
+                )
                 time.sleep(wait)
                 delay = min(delay * 2, 60)
+            except (TimeoutError, ConnectionError, OSError) as exc:
+                log.warning("Gemini streaming API request failed status=network")
+                raise self._safe_api_error(exc) from None
+            except Exception:
+                log.warning("Gemini streaming API request failed status=unknown")
+                raise GeminiClientError("Gemini request failed.") from None
