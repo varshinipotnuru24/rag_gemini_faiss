@@ -109,6 +109,11 @@ class VectorStore:
                         ON chunks(doc_id, chunk_idx);
                     CREATE INDEX IF NOT EXISTS idx_chunks_doc
                         ON chunks(doc_id);
+                    CREATE TABLE IF NOT EXISTS document_fingerprints(
+                        doc_id INTEGER PRIMARY KEY
+                            REFERENCES documents(doc_id) ON DELETE CASCADE,
+                        fingerprint TEXT NOT NULL
+                    );
                     """
                 )
 
@@ -742,10 +747,41 @@ class VectorStore:
     def _revalidate_after_write_transaction(
         self, cur: sqlite3.Cursor
     ) -> None:
-        """Refresh this instance's FAISS view inside an active write transaction."""
+        """Refresh this instance's FAISS view inside an active write transaction.
+
+        The normal fast path trusts the generation counter: all supported
+        mutations update it in the same SQLite transaction as the corpus.
+        A generation mismatch or recovery state triggers full validation.
+        """
         generation_row = cur.execute(
             "SELECT value FROM meta WHERE key='index_generation'"
         ).fetchone()
+
+        # Fast path: this instance already holds the current in-memory index.
+        # Avoid hashing every chunk and the FAISS file before every mutation.
+        # This assumes corpus writes are performed through VectorStore, so
+        # every committed change advances index_generation.
+        raw_generation = (
+            None if generation_row is None else generation_row["value"]
+        )
+        if (
+            not self._needs_recovery
+            and isinstance(raw_generation, str)
+            and raw_generation.isdigit()
+            and self.index is not None
+        ):
+            generation = int(raw_generation)
+            row_count = int(
+                cur.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
+            )
+            if (
+                generation == self._index_generation
+                and int(self.index.ntotal) == row_count
+            ):
+                return
+
+        # Slow recovery path: detect another VectorStore instance's writes,
+        # missing/invalid metadata, or an index that needs recovery.
         saved_generation_row = cur.execute(
             "SELECT value FROM meta WHERE key='saved_index_generation'"
         ).fetchone()
@@ -757,9 +793,10 @@ class VectorStore:
         ).fetchone()
 
         try:
-            generation = int(generation_row["value"]) if generation_row else 0
+            generation = int(raw_generation) if raw_generation is not None else 0
         except (TypeError, ValueError):
             generation = 0
+
         corpus_fingerprint = self._corpus_fingerprint_cursor(cur)
         saved_generation = (
             "" if saved_generation_row is None
@@ -795,9 +832,10 @@ class VectorStore:
                 disk_matches = False
 
         if not instance_matches or not disk_matches:
-            self.index = self._build_index_from_sqlite()
+            self.index = self._build_index_from_sqlite(cur)
             self._index_generation = generation
             self._corpus_hash = corpus_fingerprint
+            self._needs_recovery = False
 
     def _ensure_search_consistency(self) -> None:
         """Verify SQLite and FAISS describe the same committed snapshot."""
