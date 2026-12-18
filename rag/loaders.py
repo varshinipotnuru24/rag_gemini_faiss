@@ -170,7 +170,14 @@ def load_file(path: str | Path) -> list[Segment]:
         raise ValueError("Invalid text document: file content does not match its extension")
 
     try:
-        text = _clean(path.read_text(encoding="utf-8", errors="replace"))
+        encoded = path.read_bytes()
     except OSError as exc:
         raise ValueError("Document could not be read safely") from exc
+    try:
+        text = encoded.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError("Invalid UTF-8 encoding in text document") from exc
+    if len(text.encode("utf-8")) > MAX_EXTRACTED_TEXT_BYTES:
+        raise ValueError("Extracted text is too large")
+    text = _clean(text)
     return [Segment(text)] if text else []

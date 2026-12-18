@@ -417,27 +417,52 @@ class SemanticChunker:
         return merged
 
     def _render(self, groups: list[list[str]]) -> list[str]:
-        chunks = []
+        chunks: list[str] = []
         for i, g in enumerate(groups):
-            prefix = (
-                groups[i - 1][-self.overlap :]
-                if i > 0 and self.overlap > 0
-                else []
-            )
-            candidate = " ".join(prefix + g)
-            if len(candidate) <= self.max_chars:
-                chunks.append(candidate)
+            base_sentences = list(g)
+            prefix: list[str] = []
+            if i > 0 and self.overlap > 0:
+                previous_sentences = groups[i - 1]
+                for count in range(
+                    min(self.overlap, len(previous_sentences)),
+                    0,
+                    -1,
+                ):
+                    candidate_prefix = previous_sentences[-count:]
+                    if _chars(candidate_prefix + base_sentences) <= self.max_chars:
+                        prefix = candidate_prefix
+                        break
+
+            combined = prefix + base_sentences
+            chunks.extend(self._pack_sentences(combined))
+        return chunks
+
+    def _pack_sentences(self, sentences: list[str]) -> list[str]:
+        chunks: list[str] = []
+        current: list[str] = []
+
+        for sentence in sentences:
+            if len(sentence) > self.max_chars:
+                if current:
+                    chunks.append(" ".join(current))
+                    current = []
+                chunks.extend(
+                    sentence[offset:offset + self.max_chars]
+                    for offset in range(0, len(sentence), self.max_chars)
+                )
                 continue
 
-            candidate_groups = prefix + g
-            while candidate_groups:
-                candidate = " ".join(candidate_groups)
-                if len(candidate) <= self.max_chars:
-                    break
-                candidate_groups = candidate_groups[1:]
-            if candidate_groups:
-                chunks.append(" ".join(candidate_groups))
-        return self._fit_rendered_chunks(chunks)
+            candidate = " ".join(current + [sentence]) if current else sentence
+            if len(candidate) <= self.max_chars:
+                current.append(sentence)
+                continue
+
+            if current:
+                chunks.append(" ".join(current))
+            current = [sentence]
+        if current:
+            chunks.append(" ".join(current))
+        return chunks
 
     def _fit_rendered_chunks(self, chunks: list[str]) -> list[str]:
         fitted: list[str] = []

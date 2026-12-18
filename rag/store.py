@@ -64,6 +64,7 @@ class VectorStore:
         self._closed = False
         self._index_generation = 0
         self._corpus_hash = ""
+        self._needs_recovery = False
         self._init_db()
         self.index = self._load_or_rebuild()
 
@@ -623,6 +624,7 @@ class VectorStore:
 
         try:
             os.replace(temp, self.index_path)
+            self._needs_recovery = True
             try:
                 directory_fd = os.open(str(self.dir), os.O_RDONLY)
                 try:
@@ -632,6 +634,7 @@ class VectorStore:
             except (AttributeError, OSError):
                 pass
         except Exception as exc:
+            self._needs_recovery = True
             try:
                 temp.unlink(missing_ok=True)
             except OSError:
@@ -681,7 +684,7 @@ class VectorStore:
                     ("faiss_file_sha256", self._file_sha256()),
                 ),
             )
-            self.conn.commit()
+            self._commit_transaction()
         except Exception:
             if self.conn.in_transaction:
                 self.conn.rollback()
@@ -689,15 +692,23 @@ class VectorStore:
                 temp.unlink(missing_ok=True)
             except OSError:
                 pass
+            try:
+                self._ensure_search_consistency()
+            except Exception:
+                self._needs_recovery = True
             raise
 
         self.index = candidate
         self._index_generation = index_generation
         self._corpus_hash = corpus_fingerprint
+        self._needs_recovery = False
 
     def _begin_immediate(self) -> sqlite3.Cursor:
         self.conn.execute("BEGIN IMMEDIATE")
         return self.conn.cursor()
+
+    def _commit_transaction(self) -> None:
+        self.conn.commit()
 
     def _revalidate_after_write_transaction(
         self, cur: sqlite3.Cursor
@@ -758,6 +769,95 @@ class VectorStore:
             self.index = self._build_index_from_sqlite()
             self._index_generation = generation
             self._corpus_hash = corpus_fingerprint
+
+    def _ensure_search_consistency(self) -> None:
+        """Verify SQLite and FAISS describe the same committed snapshot."""
+        self._ensure_open()
+        if self.conn.in_transaction:
+            raise RuntimeError("Store has an active transaction")
+
+        cur = self._begin_immediate()
+        temp: Optional[Path] = None
+        try:
+            corpus_fingerprint = self._corpus_fingerprint_cursor(cur)
+            index_generation = self._meta_int_cursor(
+                cur, "index_generation"
+            )
+            saved_generation = self._meta_text_cursor(
+                cur, "saved_index_generation"
+            )
+            saved_fingerprint = self._meta_text_cursor(
+                cur, "saved_corpus_fingerprint"
+            )
+            saved_file_hash = self._meta_text_cursor(
+                cur, "faiss_file_sha256"
+            )
+
+            disk_matches = (
+                saved_generation == str(index_generation)
+                and saved_fingerprint == corpus_fingerprint
+                and bool(saved_file_hash)
+                and self.index_path.exists()
+            )
+            if disk_matches:
+                try:
+                    disk_matches = saved_file_hash == self._file_sha256()
+                except OSError:
+                    disk_matches = False
+
+            instance_matches = (
+                not self._needs_recovery
+                and index_generation == self._index_generation
+                and corpus_fingerprint == self._corpus_hash
+                and int(self.index.ntotal) == self._count()
+            )
+
+            if instance_matches and disk_matches:
+                self.conn.commit()
+                return
+
+            candidate = self._build_index_from_sqlite(cur)
+            temp = self._write_candidate_temp(candidate)
+            os.replace(temp, self.index_path)
+            apply_private_permissions(self.index_path)
+            try:
+                directory_fd = os.open(str(self.dir), os.O_RDONLY)
+                try:
+                    os.fsync(directory_fd)
+                finally:
+                    os.close(directory_fd)
+            except (AttributeError, OSError):
+                pass
+
+            cur.executemany(
+                """
+                INSERT INTO meta(key, value) VALUES (?, ?)
+                ON CONFLICT(key) DO UPDATE SET value=excluded.value
+                """,
+                (
+                    ("saved_index_generation", str(index_generation)),
+                    ("saved_corpus_fingerprint", corpus_fingerprint),
+                    ("faiss_file_sha256", self._file_sha256()),
+                ),
+            )
+            self.conn.commit()
+            self.index = candidate
+            self._index_generation = index_generation
+            self._corpus_hash = corpus_fingerprint
+            self._needs_recovery = False
+        except Exception as exc:
+            if self.conn.in_transaction:
+                self.conn.rollback()
+            self._needs_recovery = True
+            if temp is not None:
+                try:
+                    temp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            raise RuntimeError(
+                "FAISS could not be verified or rebuilt safely; "
+                "search is blocked until recovery succeeds"
+            ) from exc
 
     # ------------------------------------------------------------------ writes
     def add_document(
@@ -910,6 +1010,7 @@ class VectorStore:
                 raise ValueError(f"Query vector must have {self.dim} values")
             if not np.isfinite(q).all():
                 raise ValueError("Query vector contains non-finite values")
+            self._ensure_search_consistency()
             if self.index.ntotal == 0:
                 return []
             q = np.ascontiguousarray(q.reshape(1, -1), dtype=np.float32)

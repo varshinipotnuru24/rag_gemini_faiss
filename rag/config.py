@@ -11,6 +11,34 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 load_dotenv(BASE_DIR / ".env")
 
 
+class ConfigurationError(ValueError):
+    """Controlled configuration validation error."""
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    try:
+        value = int(raw)
+    except (TypeError, ValueError) as exc:
+        raise ConfigurationError(f"{name} must be an integer") from exc
+    return value
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    try:
+        value = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise ConfigurationError(f"{name} must be a number") from exc
+    if not math.isfinite(value):
+        raise ConfigurationError(f"{name} must be finite")
+    return value
+
+
 @dataclass(frozen=True)
 class Settings:
     # --- Gemini ---
@@ -60,34 +88,38 @@ class Settings:
             api_key=os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY") or "",
             embed_model=os.getenv("GEMINI_EMBED_MODEL", cls.embed_model),
             gen_model=os.getenv("GEMINI_GEN_MODEL", cls.gen_model),
-            embed_dim=int(os.getenv("EMBED_DIM", cls.embed_dim)),
-            embed_batch_size=int(os.getenv("EMBED_BATCH_SIZE", cls.embed_batch_size)),
-            embed_min_interval=float(os.getenv("EMBED_MIN_INTERVAL", cls.embed_min_interval)),
+            embed_dim=_env_int("EMBED_DIM", cls.embed_dim),
+            embed_batch_size=_env_int("EMBED_BATCH_SIZE", cls.embed_batch_size),
+            embed_min_interval=_env_float("EMBED_MIN_INTERVAL", cls.embed_min_interval),
             data_dir=data_dir,
             chunking_strategy=os.getenv("CHUNKING_STRATEGY", cls.chunking_strategy),
-            breakpoint_percentile=float(
-                os.getenv("BREAKPOINT_PERCENTILE", cls.breakpoint_percentile)
-            ),
-            buffer_size=int(os.getenv("BUFFER_SIZE", cls.buffer_size)),
-            min_chunk_chars=int(
-                os.getenv("MIN_CHUNK_CHARS", cls.min_chunk_chars)
-            ),
-            max_chunk_chars=int(
-                os.getenv("MAX_CHUNK_CHARS", cls.max_chunk_chars)
-            ),
-            overlap_sentences=int(
-                os.getenv("OVERLAP_SENTENCES", cls.overlap_sentences)
-            ),
-            max_retries=int(os.getenv("MAX_RETRIES", cls.max_retries)),
+            breakpoint_percentile=_env_float("BREAKPOINT_PERCENTILE", cls.breakpoint_percentile),
+            buffer_size=_env_int("BUFFER_SIZE", cls.buffer_size),
+            min_chunk_chars=_env_int("MIN_CHUNK_CHARS", cls.min_chunk_chars),
+            max_chunk_chars=_env_int("MAX_CHUNK_CHARS", cls.max_chunk_chars),
+            overlap_sentences=_env_int("OVERLAP_SENTENCES", cls.overlap_sentences),
+            max_retries=_env_int("MAX_RETRIES", cls.max_retries),
+            top_k=_env_int("TOP_K", cls.top_k),
+            alpha=_env_float("ALPHA", cls.alpha),
+            candidate_multiplier=_env_int("CANDIDATE_MULTIPLIER", cls.candidate_multiplier),
+            rrf_k=_env_int("RRF_K", cls.rrf_k),
         )
         if settings.embed_dim <= 0:
-            raise ValueError("EMBED_DIM must be greater than zero")
+            raise ConfigurationError("EMBED_DIM must be greater than zero")
         if settings.embed_batch_size <= 0:
-            raise ValueError("EMBED_BATCH_SIZE must be greater than zero")
+            raise ConfigurationError("EMBED_BATCH_SIZE must be greater than zero")
         if settings.embed_min_interval < 0:
-            raise ValueError("EMBED_MIN_INTERVAL must be non-negative")
+            raise ConfigurationError("EMBED_MIN_INTERVAL must be non-negative")
         if settings.max_retries < 1:
-            raise ValueError("MAX_RETRIES must be at least 1")
+            raise ConfigurationError("MAX_RETRIES must be at least 1")
+        if settings.top_k < 1:
+            raise ConfigurationError("TOP_K must be greater than zero")
+        if not math.isfinite(settings.alpha) or not 0.0 <= settings.alpha <= 1.0:
+            raise ConfigurationError("ALPHA must be between 0.0 and 1.0")
+        if settings.candidate_multiplier < 1:
+            raise ConfigurationError("CANDIDATE_MULTIPLIER must be greater than zero")
+        if settings.rrf_k < 1:
+            raise ConfigurationError("RRF_K must be greater than zero")
         if not settings.embed_model.strip():
             raise ValueError("GEMINI_EMBED_MODEL must not be empty")
         if not settings.gen_model.strip():
@@ -102,16 +134,16 @@ class Settings:
             settings.chunking_strategy.strip().lower(),
         )
         if normalized_strategy not in {"fixed", "sentence", "recursive", "semantic"}:
-            raise ValueError("CHUNKING_STRATEGY must be fixed, sentence, recursive, or semantic")
+            raise ConfigurationError("CHUNKING_STRATEGY must be fixed, sentence, recursive, or semantic")
         settings = replace(settings, chunking_strategy=normalized_strategy)
         if not math.isfinite(settings.breakpoint_percentile) or not (
             50 <= settings.breakpoint_percentile <= 99
         ):
-            raise ValueError("breakpoint_percentile must be between 50 and 99")
+            raise ConfigurationError("breakpoint_percentile must be between 50 and 99")
         if settings.buffer_size < 0:
-            raise ValueError("BUFFER_SIZE must be non-negative")
+            raise ConfigurationError("BUFFER_SIZE must be non-negative")
         if settings.overlap_sentences < 0:
-            raise ValueError("OVERLAP_SENTENCES must be non-negative")
+            raise ConfigurationError("OVERLAP_SENTENCES must be non-negative")
         if settings.min_chunk_chars < 1 or settings.max_chunk_chars < settings.min_chunk_chars:
-            raise ValueError("Invalid chunk size range")
+            raise ConfigurationError("Invalid chunk size range")
         return settings

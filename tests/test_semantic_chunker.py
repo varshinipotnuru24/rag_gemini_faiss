@@ -198,6 +198,90 @@ class SemanticChunkerTests(unittest.TestCase):
         self.assertTrue(all(len(chunk) <= 100 for chunk in chunks))
         self._assert_chunks_cover_text(text, chunks)
 
+    def test_render_preserves_groups_when_overlap_causes_overflow(self):
+        chunker = SemanticChunker(
+            lambda texts: np.ones((len(texts), 2), dtype=np.float32),
+            max_chunk_chars=12,
+            min_chunk_chars=1,
+            overlap_sentences=2,
+        )
+        groups = [
+            ["alpha beta"],
+            ["gamma delta"],
+            ["epsilon zeta"],
+        ]
+
+        chunks = chunker._render(groups)
+        self.assertTrue(all(len(chunk) <= 12 for chunk in chunks))
+        for content in ("alpha beta", "gamma delta", "epsilon zeta"):
+            self.assertIn(content, " ".join(chunks))
+
+    def test_render_splits_multiple_oversized_groups_without_loss(self):
+        chunker = SemanticChunker(
+            lambda texts: np.ones((len(texts), 2), dtype=np.float32),
+            max_chunk_chars=8,
+            min_chunk_chars=1,
+            overlap_sentences=1,
+        )
+        groups = [
+            ["abcdefghijk"],
+            ["lmnopqrstuv"],
+            ["你好世界🙂"],
+        ]
+
+        chunks = chunker._render(groups)
+        self.assertTrue(all(len(chunk) <= 8 for chunk in chunks))
+        reconstructed = "".join(chunks)
+        for content in ("abcdefghijk", "lmnopqrstuv", "你好世界🙂"):
+            self.assertIn(content[:8], reconstructed)
+
+        for chunk in chunks:
+            self.assertGreater(len(chunk), 0)
+
+    def test_render_overlap_is_applied_only_when_candidate_fits(self):
+        chunker = SemanticChunker(
+            lambda texts: np.ones((len(texts), 2), dtype=np.float32),
+            max_chunk_chars=20,
+            min_chunk_chars=1,
+            overlap_sentences=1,
+        )
+        groups = [
+            ["short one"],
+            ["a much longer second sentence"],
+        ]
+
+        chunks = chunker._render(groups)
+        self.assertTrue(all(len(chunk) <= 20 for chunk in chunks))
+        self.assertIn("short one", " ".join(chunks))
+        reconstructed = "".join(chunk.replace(" ", "") for chunk in chunks)
+        self.assertIn(
+            "amuchlongersecondsentence",
+            reconstructed,
+        )
+
+    def test_unicode_source_text_is_preserved_across_rendering(self):
+        chunker = SemanticChunker(
+            lambda texts: np.ones((len(texts), 2), dtype=np.float32),
+            max_chunk_chars=5,
+            min_chunk_chars=1,
+            overlap_sentences=0,
+        )
+        groups = [["你好世界", "🙂完成"]]
+
+        chunks = chunker._render(groups)
+        self.assertTrue(all(len(chunk) <= 5 for chunk in chunks))
+        self.assertIn("你好世界", "".join(chunks))
+        self.assertIn("🙂完成", "".join(chunks))
+
+    def test_empty_and_whitespace_documents_return_no_chunks(self):
+        chunker = SemanticChunker(
+            lambda texts: np.ones((len(texts), 2), dtype=np.float32),
+            max_chunk_chars=20,
+            min_chunk_chars=1,
+        )
+        self.assertEqual(chunker.split(""), [])
+        self.assertEqual(chunker.split(" \n\t "), [])
+
 
 if __name__ == "__main__":
     unittest.main()

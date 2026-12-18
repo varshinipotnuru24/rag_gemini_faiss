@@ -12,8 +12,36 @@ from .config import Settings
 from .loaders import load_file
 from .retrieval import Hit, HybridRetriever
 from .store import VectorStore
+from .gemini_client import GeminiClientError
 
 ProgressFn = Callable[[str, float], None]
+
+
+class IngestionPhaseError(RuntimeError):
+    def __init__(
+        self,
+        phase: str,
+        name: str,
+        *,
+        retryable: bool = False,
+    ):
+        safe_name = str(name).replace("\r", " ").replace("\n", " ")[:255]
+        compatibility_messages = {
+            "embedding generation": f"Embedding failed for document '{safe_name}'.",
+            "vector-store insertion": f"Failed to store document '{safe_name}'.",
+            "document loading and text extraction": f"Document loading failed for document '{safe_name}'.",
+            "chunking": f"Chunking failed for document '{safe_name}'.",
+            "file validation and hashing": f"File validation or hashing failed for document '{safe_name}'.",
+        }
+        super().__init__(
+            compatibility_messages.get(
+                phase,
+                f"Ingestion failed during {phase} for document '{safe_name}'.",
+            )
+        )
+        self.phase = phase
+        self.document_name = safe_name
+        self.retryable = retryable
 
 
 def sha256_file(path: Path) -> str:
@@ -46,30 +74,45 @@ class IngestionPipeline:
         progress = progress or (lambda stage, frac: None)
         path = Path(path)
         name = name or path.name
-        digest = sha256_file(path)
+        try:
+            digest = sha256_file(path)
+        except Exception as exc:
+            raise IngestionPhaseError("file validation and hashing", name) from exc
 
-        existing = self.store.get_document(name)
+        try:
+            existing = self.store.get_document(name)
+        except Exception as exc:
+            raise IngestionPhaseError("existing-document lookup", name) from exc
         if existing and existing["sha256"] == digest and not force:
             return IngestResult(name, "skipped", existing["n_chunks"])
 
         progress("Reading file", 0.02)
-        segments = load_file(path)
+        try:
+            segments = load_file(path)
+        except Exception as exc:
+            raise IngestionPhaseError("document loading and text extraction", name) from exc
 
-        chunker = create_chunker(
-            self.s.chunking_strategy,
-            embed_fn=lambda texts: self.client.embed(texts, "SEMANTIC_SIMILARITY"),
-            breakpoint_percentile=self.s.breakpoint_percentile,
-            buffer_size=self.s.buffer_size,
-            min_chunk_chars=self.s.min_chunk_chars,
-            max_chunk_chars=self.s.max_chunk_chars,
-            overlap_sentences=self.s.overlap_sentences,
-        )
+        try:
+            chunker = create_chunker(
+                self.s.chunking_strategy,
+                embed_fn=lambda texts: self.client.embed(texts, "SEMANTIC_SIMILARITY"),
+                breakpoint_percentile=self.s.breakpoint_percentile,
+                buffer_size=self.s.buffer_size,
+                min_chunk_chars=self.s.min_chunk_chars,
+                max_chunk_chars=self.s.max_chunk_chars,
+                overlap_sentences=self.s.overlap_sentences,
+            )
+        except Exception as exc:
+            raise IngestionPhaseError("chunker configuration", name) from exc
 
         pieces: list[dict] = []
-        for i, seg in enumerate(segments):
-            progress(f"Chunking ({i + 1}/{len(segments)})", 0.05 + 0.55 * i / max(len(segments), 1))
-            for text in chunker.split(seg.text):
-                pieces.append({"text": text, "page": seg.page})
+        try:
+            for i, seg in enumerate(segments):
+                progress(f"Chunking ({i + 1}/{len(segments)})", 0.05 + 0.55 * i / max(len(segments), 1))
+                for text in chunker.split(seg.text):
+                    pieces.append({"text": text, "page": seg.page})
+        except Exception as exc:
+            raise IngestionPhaseError("chunking", name) from exc
         if not pieces:
             return IngestResult(name, "empty", 0)
         for i, p in enumerate(pieces):
@@ -83,8 +126,16 @@ class IngestionPipeline:
                 progress=lambda done, total: progress("Embedding chunks", 0.65 + 0.3 * done / total),
             )
         except Exception as exc:
-            raise RuntimeError(
-                f"Embedding failed for document '{name}'"
+            retryable = isinstance(exc, GeminiClientError) and (
+                "rate limit" in str(exc).lower()
+                or "timed out" in str(exc).lower()
+                or "temporarily unavailable" in str(exc).lower()
+                or "network" in str(exc).lower()
+            )
+            raise IngestionPhaseError(
+                "embedding generation",
+                name,
+                retryable=retryable,
             ) from exc
 
         progress("Saving to FAISS + SQLite", 0.97)
@@ -105,9 +156,7 @@ class IngestionPipeline:
                     embeddings,
                 )
         except Exception as exc:
-            raise RuntimeError(
-                f"Failed to store document '{name}'"
-            ) from exc
+            raise IngestionPhaseError("vector-store insertion", name) from exc
         progress("Done", 1.0)
         return IngestResult(name, "ingested", len(pieces))
 

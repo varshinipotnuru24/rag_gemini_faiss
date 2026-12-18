@@ -5,11 +5,12 @@ from dataclasses import replace
 import logging
 from pathlib import Path
 import re
+import sqlite3
 
 import streamlit as st
 
 from rag.config import Settings
-from rag.gemini_client import GeminiClient
+from rag.gemini_client import GeminiClient, GeminiClientError
 from rag.loaders import SUPPORTED_EXTENSIONS
 from rag.pipeline import IngestionPipeline, RAGPipeline
 from rag.store import VectorStore
@@ -20,11 +21,29 @@ from rag.upload_security import (
     validate_upload_size,
     temporary_uploaded_file,
 )
-from rag.privacy import GEMINI_ACKNOWLEDGEMENT_TEXT
+from rag.privacy import (
+    GEMINI_ACKNOWLEDGEMENT_TEXT,
+    GeminiConsentRequired,
+)
+from rag.app_reliability import (
+    delete_document_safely,
+    public_gemini_error,
+    public_store_error,
+    reload_store_safely,
+)
 
 st.set_option("server.maxUploadSize", MAX_UPLOAD_BYTES // (1024 * 1024))
 st.set_page_config(page_title="Gemini RAG", page_icon="📚", layout="wide")
-BASE = Settings.from_env()
+try:
+    BASE = Settings.from_env()
+except Exception as exc:
+    log = logging.getLogger(__name__)
+    log.error(
+        "Application configuration initialization failed exception=%s",
+        type(exc).__name__,
+    )
+    st.error("The application configuration is invalid. Check server settings and retry.")
+    st.stop()
 
 log = logging.getLogger(__name__)
 
@@ -39,6 +58,57 @@ def _public_upload_error(exc: Exception) -> str:
         if "upload" in message.lower() or "filename" in message.lower():
             return message
     return "The uploaded file could not be processed."
+
+
+def _public_store_error(exc: Exception) -> str:
+    return public_store_error(exc)
+
+
+def _public_gemini_error(exc: Exception) -> str:
+    return public_gemini_error(exc)
+
+
+def initialize_store_safely() -> VectorStore | None:
+    try:
+        return get_store(str(BASE.index_dir), BASE.embed_dim)
+    except Exception as exc:
+        log.error(
+            "Vector store initialization failed exception=%s diagnostic=%s",
+            type(exc).__name__,
+            _server_diagnostic(exc),
+        )
+        st.error(_public_store_error(exc))
+        st.caption("Check storage permissions and disk space, then reload the application.")
+        st.stop()
+        return None
+
+
+def initialize_gemini_safely(
+    api_key: str,
+    gen_model: str,
+    acknowledged: bool,
+) -> GeminiClient | None:
+    if not api_key:
+        st.warning("Enter a Gemini API key to ingest and chat.")
+        return None
+    if not acknowledged:
+        st.warning("Acknowledge Gemini data processing to enable ingestion and chat.")
+        return None
+    try:
+        return get_client(
+            api_key,
+            BASE.embed_model,
+            gen_model,
+            BASE.embed_dim,
+            acknowledged,
+        )
+    except Exception as exc:
+        log.error(
+            "Gemini initialization failed exception=%s",
+            type(exc).__name__,
+        )
+        st.error(_public_gemini_error(exc))
+        return None
 
 
 # --------------------------------------------------------------------------- cached resources
@@ -87,16 +157,7 @@ ss.setdefault("uploader_key", 0)
 ss.setdefault("ingest_log", [])
 ss.setdefault("gemini_data_processing_acknowledged", False)
 
-try:
-    store = get_store(str(BASE.index_dir), BASE.embed_dim)
-except ValueError as e:  # embedding-dimension mismatch with persisted index
-    log.error(
-        "Vector store initialization failed exception=%s diagnostic=%s",
-        type(e).__name__,
-        _server_diagnostic(e),
-    )
-    st.error("The existing vector store is incompatible with this configuration.")
-    st.stop()
+store = initialize_store_safely()
 
 # --------------------------------------------------------------------------- sidebar
 with st.sidebar:
@@ -122,19 +183,11 @@ with st.sidebar:
         key="gemini_data_processing_acknowledgement",
     )
     gen_model = st.text_input("Generation model", BASE.gen_model)
-    client = (
-        get_client(
-            api_key,
-            BASE.embed_model,
-            gen_model,
-            BASE.embed_dim,
-            ss.gemini_data_processing_acknowledged,
-        )
-        if api_key and ss.gemini_data_processing_acknowledged
-        else None
+    client = initialize_gemini_safely(
+        api_key,
+        gen_model,
+        ss.gemini_data_processing_acknowledged,
     )
-    if not client:
-        st.warning("Enter a Gemini API key to ingest and chat.")
 
     st.subheader("📥 Ingest documents")
     files = st.file_uploader(
@@ -236,11 +289,19 @@ with st.sidebar:
         c1, c2 = st.columns([5, 1])
         c1.markdown(f"**{d['name']}**  \n<small>{d['n_chunks']} chunks</small>")
         if c2.button("🗑", key=f"del_{d['doc_id']}", help="Delete from index"):
-            store.delete_document(d["name"])
-            st.rerun()()
+            deleted, message = delete_document_safely(store, d["name"])
+            if deleted:
+                st.success(message)
+                st.rerun()
+            else:
+                st.error(message)
     if st.button("↻ Reload index from disk", use_container_width=True):
-        store.reload()
-        st.rerun()
+        reloaded, message = reload_store_safely(store)
+        if reloaded:
+            st.success(message)
+            st.rerun()
+        else:
+            st.error(message)
 
     st.subheader("🔎 Retrieval")
     top_k = st.slider("Top-K chunks", 1, 15, BASE.top_k)
@@ -293,12 +354,38 @@ if question:
                 gemini_data_processing_acknowledged=True,
             )
             rag = RAGPipeline(store, client, cfg)
-            with st.spinner("Retrieving…"):
-                search_q = rag.condense_question(question, history) if rewrite else question
-                hits = rag.retrieve(search_q, top_k=top_k, alpha=alpha, fusion=fusion)
+            search_q = question
+            try:
+                with st.spinner("Retrieving…"):
+                    search_q = rag.condense_question(question, history) if rewrite else question
+                    hits = rag.retrieve(search_q, top_k=top_k, alpha=alpha, fusion=fusion)
+            except Exception as exc:
+                log.error(
+                    "Chat retrieval failed exception=%s",
+                    type(exc).__name__,
+                )
+                st.error("Relevant documents could not be retrieved. Please try again.")
+                st.stop()
+
             if search_q != question:
                 st.caption(f"🔍 Searched for: *{search_q}*")
-            answer = st.write_stream(rag.stream_answer(question, hits, history))
+            try:
+                answer = st.write_stream(rag.stream_answer(question, hits, history))
+            except GeminiClientError as exc:
+                log.error(
+                    "Chat generation failed exception=%s",
+                    type(exc).__name__,
+                )
+                st.error(str(exc))
+                st.stop()
+            except Exception as exc:
+                log.error(
+                    "Chat generation failed exception=%s",
+                    type(exc).__name__,
+                )
+                st.error("The answer could not be generated. Please try again.")
+                st.stop()
+
             sources = [h.to_dict(i) for i, h in enumerate(hits, 1)]
             if sources:
                 render_sources(sources)

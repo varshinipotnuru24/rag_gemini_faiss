@@ -1,12 +1,14 @@
 import logging
 import tempfile
 import unittest
+from types import SimpleNamespace
 from dataclasses import replace
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from rag.config import Settings
 from rag.gemini_client import GeminiClient, GeminiClientError
+import numpy as np
 
 
 class GeminiPrivacyTests(unittest.TestCase):
@@ -73,17 +75,15 @@ class GeminiPrivacyTests(unittest.TestCase):
                 f"network payload included {secret}"
             )
             client = GeminiClient(settings)
-            with self.assertLogs("rag.gemini_client", level="WARNING") as captured:
-                with self.assertRaisesRegex(
-                    GeminiClientError,
-                    "timed out|network",
-                ) as caught:
-                    client.embed(["document text"], "RETRIEVAL_DOCUMENT")
+            with self.assertRaisesRegex(
+                GeminiClientError,
+                "timed out|network",
+            ) as caught:
+                client.embed(["document text"], "RETRIEVAL_DOCUMENT")
 
         rendered = str(caught.exception)
         self.assertNotIn(secret, rendered)
         self.assertNotIn("document text", rendered)
-        self.assertNotIn(secret, "\n".join(captured.output))
 
     def test_timeout_error_is_sanitized(self):
         settings = replace(
@@ -158,6 +158,278 @@ class GeminiPrivacyTests(unittest.TestCase):
         self.assertIn("GEMINI_API_KEY=your_api_key_here", env_example)
         self.assertNotRegex(env_example, r"AIza[0-9A-Za-z_-]{20,}")
         self.assertIn(".env", gitignore)
+
+    def _client(self, max_retries=3, dim=4):
+        settings = replace(
+            Settings(),
+            api_key="test-secret",
+            embed_dim=dim,
+            max_retries=max_retries,
+            gemini_data_processing_acknowledged=True,
+        )
+        with patch("rag.gemini_client.genai.Client"):
+            client = GeminiClient(settings)
+        return client
+
+    def test_embedding_count_mismatch_is_rejected(self):
+        client = self._client(dim=4)
+        response = SimpleNamespace(
+            embeddings=[SimpleNamespace(values=[1.0] * 4)]
+        )
+        client.client = SimpleNamespace(
+            models=SimpleNamespace(
+                embed_content=Mock(return_value=response)
+            )
+        )
+
+        with self.assertRaisesRegex(
+            GeminiClientError,
+            "count does not match",
+        ):
+            client.embed(["one", "two"])
+
+    def test_wrong_embedding_dimension_is_rejected(self):
+        client = self._client(dim=4)
+        response = SimpleNamespace(
+            embeddings=[SimpleNamespace(values=[1.0, 2.0])]
+        )
+        client.client = SimpleNamespace(
+            models=SimpleNamespace(
+                embed_content=Mock(return_value=response)
+            )
+        )
+
+        with self.assertRaisesRegex(GeminiClientError, "wrong dimension"):
+            client.embed(["one"])
+
+    def test_non_numeric_embedding_values_are_rejected(self):
+        client = self._client(dim=2)
+        response = SimpleNamespace(
+            embeddings=[
+                SimpleNamespace(values=["bad", "value"])
+            ]
+        )
+        client.client = SimpleNamespace(
+            models=SimpleNamespace(
+                embed_content=Mock(return_value=response)
+            )
+        )
+
+        with self.assertRaisesRegex(GeminiClientError, "non-numeric"):
+            client.embed(["one"])
+
+    def test_nan_and_infinite_embeddings_are_rejected(self):
+        client = self._client(dim=2)
+        for values in ([np.nan, 1.0], [np.inf, 1.0]):
+            with self.subTest(values=values):
+                response = SimpleNamespace(
+                    embeddings=[SimpleNamespace(values=values)]
+                )
+                client.client = SimpleNamespace(
+                    models=SimpleNamespace(
+                        embed_content=Mock(return_value=response)
+                    )
+                )
+                with self.assertRaisesRegex(
+                    GeminiClientError,
+                    "non-finite",
+                ):
+                    client.embed(["one"])
+
+    def test_missing_and_empty_embeddings_are_rejected(self):
+        client = self._client(dim=2)
+
+        missing = SimpleNamespace(embeddings=None)
+        client.client = SimpleNamespace(
+            models=SimpleNamespace(
+                embed_content=Mock(return_value=missing)
+            )
+        )
+        with self.assertRaisesRegex(GeminiClientError, "missing"):
+            client.embed(["one"])
+
+        empty = SimpleNamespace(
+            embeddings=[SimpleNamespace(values=[])]
+        )
+        client.client = SimpleNamespace(
+            models=SimpleNamespace(
+                embed_content=Mock(return_value=empty)
+            )
+        )
+        with self.assertRaisesRegex(GeminiClientError, "empty"):
+            client.embed(["one"])
+
+    def test_successful_embeddings_preserve_input_order(self):
+        client = self._client(dim=2)
+        response = SimpleNamespace(
+            embeddings=[
+                SimpleNamespace(values=[1.0, 0.0]),
+                SimpleNamespace(values=[0.0, 1.0]),
+            ]
+        )
+        client.client = SimpleNamespace(
+            models=SimpleNamespace(
+                embed_content=Mock(return_value=response)
+            )
+        )
+
+        result = client.embed(["first", "second"])
+        np.testing.assert_array_equal(
+            result,
+            np.array([[1.0, 0.0], [0.0, 1.0]], dtype=np.float32),
+        )
+
+    def test_successful_retry_after_timeout(self):
+        client = self._client(max_retries=3)
+        response = SimpleNamespace(
+            embeddings=[SimpleNamespace(values=[1.0, 0.0, 0.0, 0.0])]
+        )
+        mock = Mock(
+            side_effect=[TimeoutError("timeout"), response]
+        )
+        client.client = SimpleNamespace(
+            models=SimpleNamespace(embed_content=mock)
+        )
+
+        with patch("rag.gemini_client.time.sleep"), patch(
+            "rag.gemini_client.random.uniform",
+            return_value=1.0,
+        ):
+            result = client.embed(["text"])
+
+        self.assertEqual(result.shape, (1, 4))
+        self.assertEqual(mock.call_count, 2)
+
+    def test_successful_retry_after_network_error(self):
+        client = self._client(max_retries=3)
+        response = SimpleNamespace(
+            embeddings=[SimpleNamespace(values=[1.0, 0.0, 0.0, 0.0])]
+        )
+        mock = Mock(
+            side_effect=[ConnectionError("network"), response]
+        )
+        client.client = SimpleNamespace(
+            models=SimpleNamespace(embed_content=mock)
+        )
+
+        with patch("rag.gemini_client.time.sleep"):
+            result = client.embed(["text"])
+
+        self.assertEqual(result.shape, (1, 4))
+        self.assertEqual(mock.call_count, 2)
+
+    def test_rate_limit_retries_then_succeeds(self):
+        client = self._client(max_retries=3)
+
+        class MockAPIError(Exception):
+            code = 429
+
+        response = SimpleNamespace(
+            embeddings=[SimpleNamespace(values=[1.0, 0.0, 0.0, 0.0])]
+        )
+        mock = Mock(
+            side_effect=[MockAPIError("secret payload"), response]
+        )
+        client.client = SimpleNamespace(
+            models=SimpleNamespace(embed_content=mock)
+        )
+
+        with patch("rag.gemini_client.time.sleep"):
+            result = client.embed(["text"])
+
+        self.assertEqual(result.shape, (1, 4))
+        self.assertEqual(mock.call_count, 2)
+
+    def test_permanent_authentication_failure_is_not_retried(self):
+        client = self._client(max_retries=5)
+
+        class MockAPIError(Exception):
+            code = 401
+
+        mock = Mock(
+            side_effect=MockAPIError("secret-key payload")
+        )
+        client.client = SimpleNamespace(
+            models=SimpleNamespace(embed_content=mock)
+        )
+
+        with patch("rag.gemini_client.time.sleep") as sleep:
+            with self.assertRaisesRegex(
+                GeminiClientError,
+                "authentication",
+            ):
+                client.embed(["text"])
+
+        self.assertEqual(mock.call_count, 1)
+        sleep.assert_not_called()
+
+    def test_retry_exhaustion_respects_max_retries(self):
+        client = self._client(max_retries=3)
+        mock = Mock(
+            side_effect=TimeoutError("secret document payload")
+        )
+        client.client = SimpleNamespace(
+            models=SimpleNamespace(embed_content=mock)
+        )
+
+        with patch("rag.gemini_client.time.sleep"):
+            with self.assertRaisesRegex(
+                GeminiClientError,
+                "timed out",
+            ):
+                client.embed(["text"])
+
+        self.assertEqual(mock.call_count, 3)
+
+    def test_retry_logs_do_not_include_sensitive_payload(self):
+        client = self._client(max_retries=2)
+        secret = "test-secret-document-payload"
+        mock = Mock(
+            side_effect=[
+                ConnectionError(secret),
+                SimpleNamespace(
+                    embeddings=[
+                        SimpleNamespace(values=[1.0, 0.0, 0.0, 0.0])
+                    ]
+                ),
+            ]
+        )
+        client.client = SimpleNamespace(
+            models=SimpleNamespace(embed_content=mock)
+        )
+
+        with self.assertLogs("rag.gemini_client", level="WARNING") as captured:
+            with patch("rag.gemini_client.time.sleep"):
+                client.embed(["document text"])
+
+        logs = "\n".join(captured.output)
+        self.assertNotIn(secret, logs)
+        self.assertNotIn("document text", logs)
+
+    def test_stream_retry_stops_after_partial_output(self):
+        client = self._client(max_retries=5)
+
+        def partial_stream():
+            yield SimpleNamespace(text="partial")
+            raise ConnectionError("secret network payload")
+
+        stream_mock = Mock(return_value=partial_stream())
+        client.client = SimpleNamespace(
+            models=SimpleNamespace(
+                generate_content_stream=stream_mock
+            )
+        )
+
+        pieces = []
+        with self.assertRaisesRegex(
+            GeminiClientError,
+            "timed out|network",
+        ):
+            for piece in client.generate_stream("question"):
+                pieces.append(piece)
+
+        self.assertEqual(pieces, ["partial"])
+        self.assertEqual(stream_mock.call_count, 1)
 
 
 if __name__ == "__main__":

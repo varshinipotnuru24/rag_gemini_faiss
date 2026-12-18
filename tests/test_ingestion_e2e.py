@@ -14,7 +14,7 @@ except ImportError:
 from rag.chunking import FixedSizeChunker, RecursiveCharacterChunker
 from rag.config import Settings
 from rag.loaders import Segment, load_file
-from rag.pipeline import IngestionPipeline
+from rag.pipeline import IngestionPhaseError, IngestionPipeline
 from rag.store import VectorStore
 
 
@@ -216,7 +216,7 @@ class IngestionEndToEndTests(unittest.TestCase):
         path = self.root / "data.csv"
         path.write_text("a,b\n1,2\n", encoding="utf-8")
 
-        with self.assertRaisesRegex(ValueError, "Unsupported file type"):
+        with self.assertRaisesRegex(IngestionPhaseError, "Document loading failed"):
             IngestionPipeline(
                 self.store,
                 MockEmbedClient(),

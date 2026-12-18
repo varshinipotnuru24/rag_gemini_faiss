@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import re
 import threading
+import math
 from dataclasses import dataclass
 from typing import Optional
 
@@ -87,9 +88,30 @@ class HybridRetriever:
         alpha: Optional[float] = None,
         fusion: Optional[str] = None,
     ) -> list[Hit]:
-        top_k = top_k or self.s.top_k
-        alpha = self.s.alpha if alpha is None else alpha
-        fusion = fusion or self.s.fusion
+        if top_k is None:
+            top_k = self.s.top_k
+        if isinstance(top_k, bool) or not isinstance(top_k, int):
+            raise ValueError("top_k must be a positive integer")
+        if top_k <= 0:
+            raise ValueError("top_k must be a positive integer")
+
+        if alpha is None:
+            alpha = self.s.alpha
+        if isinstance(alpha, bool) or not isinstance(alpha, (int, float)):
+            raise ValueError("alpha must be numeric")
+        alpha = float(alpha)
+        if not math.isfinite(alpha):
+            raise ValueError("alpha must be finite")
+        if alpha < 0.0 or alpha > 1.0:
+            raise ValueError("alpha must be between 0.0 and 1.0")
+
+        if fusion is None:
+            fusion = self.s.fusion
+        if not isinstance(fusion, str):
+            raise ValueError("fusion must be 'rrf' or 'weighted'")
+        fusion = fusion.strip().lower()
+        if fusion not in {"rrf", "weighted"}:
+            raise ValueError("fusion must be 'rrf' or 'weighted'")
         fetch_k = max(top_k * self.s.candidate_multiplier, 20)
 
         dense = self._dense(query, fetch_k) if alpha > 0 else []

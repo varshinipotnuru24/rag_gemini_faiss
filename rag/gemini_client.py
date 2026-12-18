@@ -3,7 +3,10 @@ from __future__ import annotations
 
 import logging
 import re
+import random
 import time
+from email.utils import parsedate_to_datetime
+from datetime import datetime, timezone
 from typing import Callable, Iterator, Optional
 
 import numpy as np
@@ -62,36 +65,91 @@ class GeminiClient:
     # ------------------------------------------------------------------ retry helpers
     @staticmethod
     def _retryable(exc: Exception) -> bool:
-        return getattr(exc, "code", None) in (429, 500, 503, 504)
+        code = getattr(exc, "code", None)
+        if code in (401, 403, 400, 422):
+            return False
+        if code is not None:
+            try:
+                code = int(code)
+            except (TypeError, ValueError):
+                return isinstance(exc, (TimeoutError, ConnectionError, OSError))
+            return code in (408, 429, 500, 502, 503, 504)
+        return isinstance(exc, (TimeoutError, ConnectionError, OSError))
 
     @staticmethod
     def _server_delay(exc: Exception) -> Optional[float]:
         m = _RETRY_HINT.search(str(exc))
         return float(m.group(1)) + 1.0 if m else None
 
+    @staticmethod
+    def _retry_after(exc: Exception) -> Optional[float]:
+        candidates = []
+        response = getattr(exc, "response", None)
+        if response is not None:
+            candidates.append(getattr(response, "headers", None))
+        candidates.append(getattr(exc, "headers", None))
+        retry_after = getattr(exc, "retry_after", None)
+        if retry_after is not None:
+            candidates.append({"Retry-After": str(retry_after)})
+
+        for headers in candidates:
+            if not headers:
+                continue
+            try:
+                value = (
+                    headers.get("Retry-After")
+                    or headers.get("retry-after")
+                )
+            except AttributeError:
+                continue
+            if value is None:
+                continue
+            try:
+                seconds = float(value)
+                if seconds >= 0:
+                    return seconds
+            except (TypeError, ValueError):
+                try:
+                    retry_date = parsedate_to_datetime(str(value))
+                    if retry_date.tzinfo is None:
+                        retry_date = retry_date.replace(tzinfo=timezone.utc)
+                    return max(
+                        0.0,
+                        (retry_date - datetime.now(timezone.utc)).total_seconds(),
+                    )
+                except (TypeError, ValueError, OverflowError):
+                    continue
+        return None
+
+    def _retry_delay(self, exc: Exception, attempt: int) -> float:
+        retry_after = self._retry_after(exc)
+        if retry_after is not None:
+            return retry_after + random.uniform(0.0, 0.25)
+        server_delay = self._server_delay(exc)
+        if server_delay is not None:
+            return server_delay
+        base = min(60.0, 2.0 ** attempt)
+        return base * random.uniform(0.5, 1.5)
+
     def _call(self, fn: Callable):
-        delay = 2.0
-        for attempt in range(self.s.max_retries):
+        max_attempts = max(1, int(self.s.max_retries))
+        for attempt in range(max_attempts):
             try:
                 return fn()
-            except errors.APIError as e:
-                if not self._retryable(e) or attempt == self.s.max_retries - 1:
-                    raise self._safe_api_error(e) from None
-                wait = self._server_delay(e) or delay
+            except Exception as exc:
+                if (
+                    not self._retryable(exc)
+                    or attempt >= max_attempts - 1
+                ):
+                    raise self._safe_api_error(exc) from None
+                wait = self._retry_delay(exc, attempt)
                 log.warning(
                     "Gemini API status=%s retrying_in=%.1fs attempt=%d",
-                    getattr(e, "code", "unknown"),
+                    getattr(exc, "code", "network"),
                     wait,
                     attempt + 1,
                 )
                 time.sleep(wait)
-                delay = min(delay * 2, 60)
-            except (TimeoutError, ConnectionError, OSError) as exc:
-                log.warning("Gemini API request failed status=network")
-                raise self._safe_api_error(exc) from None
-            except Exception:
-                log.warning("Gemini API request failed status=unknown")
-                raise GeminiClientError("Gemini request failed.") from None
 
     # ------------------------------------------------------------------ embeddings
     def embed(
@@ -124,7 +182,55 @@ class GeminiClient:
                 )
             )
             self._last_embed_call = time.monotonic()
-            vectors.extend(e.values for e in resp.embeddings)
+            embeddings = getattr(resp, "embeddings", None)
+            if embeddings is None:
+                raise GeminiClientError(
+                    "Gemini returned invalid embeddings: missing embedding list."
+                )
+            if len(embeddings) != len(batch):
+                raise GeminiClientError(
+                    "Gemini returned invalid embeddings: count does not match input."
+                )
+
+            for embedding in embeddings:
+                values = getattr(embedding, "values", None)
+                if values is None:
+                    raise GeminiClientError(
+                        "Gemini returned invalid embeddings: empty embedding."
+                    )
+                try:
+                    raw = np.asarray(values)
+                except Exception:
+                    raise GeminiClientError(
+                        "Gemini returned invalid embeddings: non-numeric values."
+                    ) from None
+                if raw.ndim != 1 or raw.size == 0:
+                    raise GeminiClientError(
+                        "Gemini returned invalid embeddings: empty embedding."
+                    )
+                if raw.size != self.dim:
+                    raise GeminiClientError(
+                        "Gemini returned invalid embeddings: wrong dimension."
+                    )
+                if not np.issubdtype(raw.dtype, np.number):
+                    raise GeminiClientError(
+                        "Gemini returned invalid embeddings: non-numeric values."
+                    )
+                if np.issubdtype(raw.dtype, np.complexfloating):
+                    raise GeminiClientError(
+                        "Gemini returned invalid embeddings: non-numeric values."
+                    )
+                try:
+                    vector = np.ascontiguousarray(raw, dtype=np.float32)
+                except (TypeError, ValueError, OverflowError):
+                    raise GeminiClientError(
+                        "Gemini returned invalid embeddings: non-numeric values."
+                    ) from None
+                if not np.isfinite(vector).all():
+                    raise GeminiClientError(
+                        "Gemini returned invalid embeddings: non-finite values."
+                    )
+                vectors.append(vector)
             if progress:
                 progress(min(i + bs, len(texts)), len(texts))
 
@@ -148,8 +254,8 @@ class GeminiClient:
     def generate_stream(
         self, prompt: str, system: Optional[str] = None, temperature: float = 0.2
     ) -> Iterator[str]:
-        delay = 2.0
-        for attempt in range(self.s.max_retries):
+        max_attempts = max(1, int(self.s.max_retries))
+        for attempt in range(max_attempts):
             started = False
             try:
                 stream = self.client.models.generate_content_stream(
@@ -160,20 +266,18 @@ class GeminiClient:
                         started = True
                         yield chunk.text
                 return
-            except errors.APIError as e:
-                if started or not self._retryable(e) or attempt == self.s.max_retries - 1:
-                    raise self._safe_api_error(e) from None
-                wait = self._server_delay(e) or delay
+            except Exception as exc:
+                if (
+                    started
+                    or not self._retryable(exc)
+                    or attempt >= max_attempts - 1
+                ):
+                    raise self._safe_api_error(exc) from None
+                wait = self._retry_delay(exc, attempt)
                 log.warning(
-                    "Gemini streaming API status=%s retrying_in=%.1fs",
-                    getattr(e, "code", "unknown"),
+                    "Gemini streaming API status=%s retrying_in=%.1fs attempt=%d",
+                    getattr(exc, "code", "network"),
                     wait,
+                    attempt + 1,
                 )
                 time.sleep(wait)
-                delay = min(delay * 2, 60)
-            except (TimeoutError, ConnectionError, OSError) as exc:
-                log.warning("Gemini streaming API request failed status=network")
-                raise self._safe_api_error(exc) from None
-            except Exception:
-                log.warning("Gemini streaming API request failed status=unknown")
-                raise GeminiClientError("Gemini request failed.") from None

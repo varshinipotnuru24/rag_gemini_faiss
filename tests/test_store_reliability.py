@@ -1,6 +1,7 @@
 import tempfile
 import threading
 import unittest
+import sqlite3
 from pathlib import Path
 from unittest.mock import patch
 
@@ -501,6 +502,128 @@ class VectorStoreReliabilityTests(unittest.TestCase):
             reopened.close()
 
         self.store = VectorStore(index_dir, DIM)
+
+    def test_search_detects_external_insert_without_unnecessary_rebuild(self):
+        first = self.store
+        second = VectorStore(self.store.dir, DIM)
+        try:
+            first.add_document(
+                "before.txt", "before", pieces("before"),
+                embeddings(1),
+            )
+            with patch.object(
+                first,
+                "_build_index_from_sqlite",
+                wraps=first._build_index_from_sqlite,
+            ) as rebuild:
+                result = first.search(
+                    np.ascontiguousarray(
+                        np.eye(DIM, dtype=np.float32)[0].reshape(1, -1)
+                    ),
+                    1,
+                )
+                self.assertTrue(result)
+                rebuild.assert_not_called()
+
+                second.add_document(
+                    "external.txt", "external", pieces("external"),
+                    embeddings(1),
+                )
+                result = first.search(
+                    np.ascontiguousarray(
+                        np.eye(DIM, dtype=np.float32)[0].reshape(1, -1)
+                    ),
+                    2,
+                )
+                self.assertTrue(result)
+                rebuild.assert_called()
+        finally:
+            second.close()
+
+    def test_search_detects_external_replace_and_delete(self):
+        second = VectorStore(self.store.dir, DIM)
+        try:
+            self.store.add_document(
+                "replace.txt", "old", pieces("old"),
+                embeddings(1),
+            )
+            second.search(
+                np.ascontiguousarray(
+                    np.eye(DIM, dtype=np.float32)[0].reshape(1, -1)
+                ),
+                1,
+            )
+
+            second.add_document(
+                "replace.txt", "new", pieces("replacement"),
+                embeddings(1),
+            )
+            result = self.store.search(
+                np.ascontiguousarray(
+                    np.eye(DIM, dtype=np.float32)[0].reshape(1, -1)
+                ),
+                2,
+            )
+            self.assertTrue(result)
+            self.assertEqual(
+                self.store.get_document("replace.txt")["sha256"],
+                "new",
+            )
+
+            second.delete_document("replace.txt")
+            self.store.search(
+                np.ascontiguousarray(
+                    np.eye(DIM, dtype=np.float32)[0].reshape(1, -1)
+                ),
+                2,
+            )
+            self.assertIsNone(self.store.get_document("replace.txt"))
+        finally:
+            second.close()
+
+    def test_sqlite_commit_failure_after_faiss_replacement_recovers_search(self):
+        with patch.object(
+            self.store,
+            "_commit_transaction",
+            side_effect=sqlite3.OperationalError("forced commit failure"),
+        ):
+            with self.assertRaisesRegex(
+                sqlite3.OperationalError,
+                "forced commit",
+            ):
+                self.store.add_document(
+                    "failed.txt", "failed", pieces("failed"),
+                    embeddings(1),
+                )
+
+            result = self.store.search(
+                np.ascontiguousarray(
+                    np.eye(DIM, dtype=np.float32)[0].reshape(1, -1)
+                ),
+                1,
+            )
+            self.assertEqual(result, [])
+
+        self.assertIsNone(self.store.get_document("failed.txt"))
+        self.assertEqual(self.store.stats()["chunks"], 0)
+        self.assertEqual(self.store.stats()["vectors"], 0)
+
+    def test_faiss_replace_failure_marks_store_for_recovery(self):
+        with patch("rag.store.os.replace", side_effect=OSError("replace failed")):
+            with self.assertRaisesRegex(RuntimeError, "could not be replaced"):
+                self.store.add_document(
+                    "committed.txt", "digest", pieces("committed"),
+                    embeddings(1),
+                )
+
+        self.assertTrue(self.store._needs_recovery)
+        self.store.search(
+            np.ascontiguousarray(
+                np.eye(DIM, dtype=np.float32)[0].reshape(1, -1)
+            ),
+            1,
+        )
+        self.assertFalse(self.store._needs_recovery)
 
     def test_embedding_dimension_and_values_are_validated(self):
         with self.assertRaisesRegex(ValueError, "shape"):
