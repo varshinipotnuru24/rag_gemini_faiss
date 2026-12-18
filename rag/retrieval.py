@@ -65,17 +65,56 @@ class HybridRetriever:
             self._bm25 = BM25Okapi([tokenize(t) or ["_"] for _, t in rows]) if rows else None
             self._sig = sig
 
+    def _has_vectors(self) -> bool:
+        if type(self.store) is VectorStore:
+            with self.store.lock:
+                self.store._ensure_open()
+                return int(self.store.index.ntotal) > 0
+        return int(self.store.stats()["vectors"]) > 0
+
     def _sparse(self, query: str, k: int) -> list[tuple[int, float]]:
         self._ensure_bm25()
         tokens = tokenize(query)
-        if self._bm25 is None or not tokens:
+        if self._bm25 is None or not tokens or k <= 0:
             return []
-        scores = self._bm25.get_scores(tokens)
-        order = np.argsort(-scores)[:k]
-        return [(self._bm25_ids[i], float(scores[i])) for i in order if scores[i] > 0]
+        idf = self._bm25.idf
+        counts: dict[str, int] = {}
+        has_duplicates = False
+        for token in tokens:
+            if token not in idf:
+                continue
+            if token in counts:
+                counts[token] += 1
+                has_duplicates = True
+            else:
+                counts[token] = 1
+        if not counts:
+            return []
+        if not has_duplicates:
+            scores = self._bm25.get_scores(list(counts))
+        else:
+            groups: dict[int, list[str]] = {}
+            for token, count in counts.items():
+                groups.setdefault(count, []).append(token)
+            scores = None
+            for count, group_tokens in groups.items():
+                part = self._bm25.get_scores(group_tokens)
+                if count != 1:
+                    part = part * count
+                scores = part if scores is None else scores + part
+        positive = np.flatnonzero(scores > 0)
+        if positive.size == 0:
+            return []
+        if positive.size > k:
+            positive_scores = scores[positive]
+            top_idx = np.argpartition(-positive_scores, k - 1)[:k]
+            order = positive[top_idx[np.argsort(-positive_scores[top_idx])]]
+        else:
+            order = positive[np.argsort(-scores[positive])]
+        return [(self._bm25_ids[int(i)], float(scores[i])) for i in order]
 
     def _dense(self, query: str, k: int) -> list[tuple[int, float]]:
-        if self.store.stats()["vectors"] == 0:
+        if not self._has_vectors():
             return []
         qvec = self.client.embed([query], "RETRIEVAL_QUERY")[0]
         return self.store.search(qvec, k)
