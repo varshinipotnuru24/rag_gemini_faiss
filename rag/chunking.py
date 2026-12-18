@@ -395,71 +395,106 @@ class SemanticChunker:
     def _enforce_sizes(self, groups: list[list[str]]) -> list[list[str]]:
         # 1) split oversized groups
         sized: list[list[str]] = []
+        sized_lens: list[int] = []
         for g in groups:
             cur: list[str] = []
+            cur_len = 0
             for s in g:
-                if cur and _chars(cur + [s]) > self.max_chars:
+                s_len = len(s)
+                if cur and cur_len + 1 + s_len > self.max_chars:
                     sized.append(cur)
+                    sized_lens.append(cur_len)
                     cur = []
+                    cur_len = 0
+                cur_len = cur_len + 1 + s_len if cur else s_len
                 cur.append(s)
             if cur:
                 sized.append(cur)
+                sized_lens.append(cur_len)
 
         # 2) merge undersized groups into neighbours (without exceeding max)
         merged: list[list[str]] = []
-        for g in sized:
-            if merged and _chars(merged[-1]) < self.min_chars and _chars(merged[-1] + g) <= self.max_chars:
-                merged[-1] = merged[-1] + g
+        merged_lens: list[int] = []
+        for g, g_len in zip(sized, sized_lens):
+            if (
+                merged
+                and merged_lens[-1] < self.min_chars
+                and merged_lens[-1] + 1 + g_len <= self.max_chars
+            ):
+                merged[-1].extend(g)
+                merged_lens[-1] += 1 + g_len
             else:
                 merged.append(g)
-        if len(merged) > 1 and _chars(merged[-1]) < self.min_chars and _chars(merged[-2] + merged[-1]) <= self.max_chars:
-            merged[-2] = merged[-2] + merged.pop()
+                merged_lens.append(g_len)
+        if (
+            len(merged) > 1
+            and merged_lens[-1] < self.min_chars
+            and merged_lens[-2] + 1 + merged_lens[-1] <= self.max_chars
+        ):
+            merged[-2].extend(merged.pop())
         return merged
 
     def _render(self, groups: list[list[str]]) -> list[str]:
         chunks: list[str] = []
         for i, g in enumerate(groups):
-            base_sentences = list(g)
             prefix: list[str] = []
             if i > 0 and self.overlap > 0:
                 previous_sentences = groups[i - 1]
-                for count in range(
-                    min(self.overlap, len(previous_sentences)),
-                    0,
-                    -1,
-                ):
-                    candidate_prefix = previous_sentences[-count:]
-                    if _chars(candidate_prefix + base_sentences) <= self.max_chars:
-                        prefix = candidate_prefix
-                        break
+                max_count = min(self.overlap, len(previous_sentences))
+                if max_count > 0:
+                    base_len = _chars(g)
+                    has_base = bool(g)
+                    best_count = 0
+                    prefix_len = 0
+                    for offset in range(1, max_count + 1):
+                        sentence = previous_sentences[-offset]
+                        prefix_len = (
+                            len(sentence)
+                            if offset == 1
+                            else prefix_len + 1 + len(sentence)
+                        )
+                        total_len = (
+                            prefix_len + 1 + base_len if has_base else prefix_len
+                        )
+                        if total_len <= self.max_chars:
+                            best_count = offset
+                        else:
+                            break
+                    if best_count > 0:
+                        prefix = previous_sentences[-best_count:]
 
-            combined = prefix + base_sentences
+            combined = prefix + g if prefix else g
             chunks.extend(self._pack_sentences(combined))
         return chunks
 
     def _pack_sentences(self, sentences: list[str]) -> list[str]:
         chunks: list[str] = []
         current: list[str] = []
+        current_len = 0
 
         for sentence in sentences:
-            if len(sentence) > self.max_chars:
+            sentence_len = len(sentence)
+            if sentence_len > self.max_chars:
                 if current:
                     chunks.append(" ".join(current))
                     current = []
+                    current_len = 0
                 chunks.extend(
                     sentence[offset:offset + self.max_chars]
-                    for offset in range(0, len(sentence), self.max_chars)
+                    for offset in range(0, sentence_len, self.max_chars)
                 )
                 continue
 
-            candidate = " ".join(current + [sentence]) if current else sentence
-            if len(candidate) <= self.max_chars:
+            candidate_len = current_len + 1 + sentence_len if current else sentence_len
+            if candidate_len <= self.max_chars:
                 current.append(sentence)
+                current_len = candidate_len
                 continue
 
             if current:
                 chunks.append(" ".join(current))
             current = [sentence]
+            current_len = sentence_len
         if current:
             chunks.append(" ".join(current))
         return chunks

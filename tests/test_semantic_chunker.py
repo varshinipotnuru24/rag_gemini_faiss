@@ -282,6 +282,84 @@ class SemanticChunkerTests(unittest.TestCase):
         self.assertEqual(chunker.split(""), [])
         self.assertEqual(chunker.split(" \n\t "), [])
 
+    def test_pack_sentences_boundaries_and_reset_after_oversized(self):
+        chunker = SemanticChunker(
+            lambda texts: np.ones((len(texts), 2), dtype=np.float32),
+            min_chunk_chars=1,
+            max_chunk_chars=7,
+            overlap_sentences=0,
+        )
+        # "abc def" is exactly 7 chars; adding "g" forces a split.
+        self.assertEqual(
+            chunker._pack_sentences(["abc", "def", "g"]),
+            ["abc def", "g"],
+        )
+        # Oversized sentence flushes current and resets running length.
+        self.assertEqual(
+            chunker._pack_sentences(["ab", "123456789", "cd", "ef"]),
+            ["ab", "1234567", "89", "cd ef"],
+        )
+        # Empty sentence contributes separator space when followed by text.
+        self.assertEqual(
+            chunker._pack_sentences(["", "abcdef", "g"]),
+            [" abcdef", "g"],
+        )
+
+    def test_enforce_sizes_boundaries_and_input_immutability(self):
+        chunker = SemanticChunker(
+            lambda texts: np.ones((len(texts), 2), dtype=np.float32),
+            min_chunk_chars=5,
+            max_chunk_chars=10,
+            overlap_sentences=0,
+        )
+        # Splitting at exact max_chars (5 + 1 + 4 == 10) vs overflow (11),
+        # merging undersized leading/trailing groups, without mutating input.
+        groups = [["aaaaa", "bbbb", "c"], ["dd"], ["ee"]]
+        snapshot = [list(g) for g in groups]
+        self.assertEqual(
+            chunker._enforce_sizes(groups),
+            [["aaaaa", "bbbb"], ["c", "dd", "ee"]],
+        )
+        self.assertEqual(groups, snapshot)
+
+        # Group at exact min_chars (5) is not merged forward.
+        self.assertEqual(
+            chunker._enforce_sizes([["aaaaa"], ["bbbbb"]]),
+            [["aaaaa"], ["bbbbb"]],
+        )
+        # Trailing undersized group merges into previous when sum == max_chars.
+        self.assertEqual(
+            chunker._enforce_sizes([["123456"], ["789"]]),
+            [["123456", "789"]],
+        )
+        # Trailing undersized group stays separate when merge exceeds max_chars.
+        self.assertEqual(
+            chunker._enforce_sizes([["1234567"], ["890"]]),
+            [["1234567"], ["890"]],
+        )
+
+    def test_render_partial_overlap_exact_boundary_and_empty_groups(self):
+        chunker = SemanticChunker(
+            lambda texts: np.ones((len(texts), 2), dtype=np.float32),
+            min_chunk_chars=1,
+            max_chunk_chars=11,
+            overlap_sentences=3,
+        )
+        # Only last 2 sentences ("ccc", "ddd") fit with "eee" (3+1+3+1+3 == 11).
+        groups = [["aa", "ccc", "ddd"], ["eee"]]
+        snapshot = [list(g) for g in groups]
+        self.assertEqual(
+            chunker._render(groups),
+            ["aa ccc ddd", "ccc ddd eee"],
+        )
+        self.assertEqual(groups, snapshot)
+
+        # Empty groups and overlap larger than previous group are handled cleanly.
+        self.assertEqual(
+            chunker._render([[], ["ab", "cd"], []]),
+            ["ab cd", "ab cd"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
