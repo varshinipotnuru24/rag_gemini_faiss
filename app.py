@@ -32,7 +32,6 @@ from rag.app_reliability import (
     reload_store_safely,
 )
 
-st.set_option("server.maxUploadSize", MAX_UPLOAD_BYTES // (1024 * 1024))
 st.set_page_config(page_title="Gemini RAG", page_icon="📚", layout="wide")
 try:
     BASE = Settings.from_env()
